@@ -858,4 +858,105 @@ def test_a_failed_automigrate_cleanup_leaves_no_savepoint_open(tmp_path):
             ("CREATE TABLE IF NOT EXISTS foo (id PRIMARY KEY NOT NULL, a);", "SELECT * FROM nosuch_cleanup"),
         ).fetchall()
     assert not c.in_transaction, "the failed automigrate left its savepoint (a transaction) open"
+    # Undone, not kept: a RELEASE would also close the transaction, but keep the migration.
+    assert c.execute("SELECT count(*) FROM sqlite_master WHERE name = 'foo'").fetchone()[0] == 0
     close(c)
+
+
+
+# The savepoint audit (ninth review): every place the fork opens a savepoint was traced to its
+# exits; these are the last paths of that class it found, each verified on stock too.
+
+
+def _keep_table_in_a_transaction(c):
+    c.execute("CREATE TABLE IF NOT EXISTS keep (x)")
+    c.execute("BEGIN")
+    c.execute("INSERT INTO keep VALUES (1)")
+
+
+def _assert_caller_transaction_intact(c):
+    assert c.in_transaction, "the caller's transaction was rolled back"
+    assert c.execute("SELECT count(*) FROM keep").fetchone()[0] == 1
+    c.execute("COMMIT")
+
+
+def test_a_failed_fract_as_ordered_keeps_the_callers_earlier_writes(tmp_path):
+    c = connect(str(tmp_path / "fr.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE t (id PRIMARY KEY, ord)")
+    c.execute("CREATE TABLE t_fractindex (z)")  # makes the view creation fail
+    _keep_table_in_a_transaction(c)
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_fract_as_ordered('t', 'ord')").fetchall()
+    _assert_caller_transaction_intact(c)
+    close(c)
+
+
+def test_a_fract_as_ordered_that_cannot_commit_leaves_no_transaction_open(tmp_path):
+    import sqlite3
+
+    path = str(tmp_path / "frb.db")
+    c = connect(path)
+    c.isolation_level = None
+    c.execute("PRAGMA journal_mode = DELETE")
+    c.execute("PRAGMA busy_timeout = 0")
+    c.execute("CREATE TABLE t (id PRIMARY KEY, ord)")
+    c.execute("CREATE TABLE plain (x)")
+    c.execute("INSERT INTO plain VALUES (1), (2)")
+    reader = sqlite3.connect(path, isolation_level=None, timeout=0)
+    cur = reader.execute("SELECT x FROM plain")
+    cur.fetchone()
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_fract_as_ordered('t', 'ord')").fetchall()
+    assert not c.in_transaction, "the failed call left a transaction open (stock reported success)"
+    cur.fetchall()
+    reader.close()
+    close(c)
+
+
+@pytest.mark.parametrize("how", ["no_begin_alter", "caller_rolled_back_past_begin_alter"])
+def test_a_commit_alter_without_its_alteration_savepoint_keeps_the_callers_transaction(tmp_path, how):
+    # Stock, and earlier versions of this fix, fell back to a full ROLLBACK when the `alter_crr`
+    # savepoint was missing, discarding the caller's transaction. A retry after a failed
+    # crsql_commit_alter is one way to get there.
+    c = connect(str(tmp_path / "ca.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, v)")
+    c.execute("SELECT crsql_as_crr('t')")
+    _keep_table_in_a_transaction(c)
+    if how == "caller_rolled_back_past_begin_alter":
+        c.execute("SAVEPOINT s")
+        c.execute("SELECT crsql_begin_alter('t')")
+        c.execute("ROLLBACK TO s")
+        c.execute("RELEASE s")
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_commit_alter('t')").fetchall()
+    _assert_caller_transaction_intact(c)
+    # The table is still a working CRR.
+    c.execute("INSERT INTO t VALUES (1, 'v')")
+    assert cids(c, "t", 1) == {"v"}
+    close(c)
+
+
+def test_an_automigrate_that_fails_on_the_local_database_reports_an_error(tmp_path):
+    # It read the error from its in-memory database, which reported "not an error", so the
+    # caller saw success while the migration had been undone.
+    c = connect(str(tmp_path / "aml.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE q (a PRIMARY KEY NOT NULL, b)")
+    c.execute("CREATE INDEX qb ON q (b)")
+    _keep_table_in_a_transaction(c)
+    with pytest.raises(sqlite3_error()) as e:
+        c.execute(
+            "SELECT crsql_automigrate('CREATE TABLE IF NOT EXISTS keep (x); "
+            "CREATE TABLE IF NOT EXISTS q (a PRIMARY KEY NOT NULL);')"
+        ).fetchall()
+    assert "not an error" not in str(e.value), str(e.value)
+    _assert_caller_transaction_intact(c)
+    close(c)
+
+
+def sqlite3_error():
+    import sqlite3
+
+    return sqlite3.Error

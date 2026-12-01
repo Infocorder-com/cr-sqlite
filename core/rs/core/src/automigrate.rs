@@ -81,12 +81,32 @@ fn automigrate_impl(
 
         let migrate_result = migrate_to(local_db, &mem_db);
 
-        if let Err(_) = migrate_result {
+        if let Err(migrate_rc) = migrate_result {
+            // Report a real error, always. The failure may come from either database, and by now
+            // either may read "not an error" (stock reported mem_db's, so a failure on the local
+            // database came back as a successful result). Read before the undo, which replaces it.
+            let local_code = local_db.errcode();
+            let local_msg = local_db.errmsg().unwrap_or_default();
             // Undo only this function's savepoint, not the caller's transaction.
             crate::undo_own_savepoint(local_db, "automigrate_tables");
-            let mem_db_err_msg = mem_db.errmsg()?;
-            ctx.result_error(&mem_db_err_msg);
-            ctx.result_error_code(mem_db.errcode());
+            let mem_code = mem_db.errcode();
+            let (msg, code) = if local_code != ResultCode::OK {
+                (local_msg, local_code)
+            } else if mem_code != ResultCode::OK {
+                (mem_db.errmsg().unwrap_or_default(), mem_code)
+            } else if migrate_rc != ResultCode::OK {
+                (
+                    format!(
+                        "crsql_automigrate failed (result code {})",
+                        migrate_rc as i32
+                    ),
+                    migrate_rc,
+                )
+            } else {
+                ("crsql_automigrate failed".to_string(), ResultCode::ERROR)
+            };
+            ctx.result_error(&msg);
+            ctx.result_error_code(code);
             cleanup(mem_db)?;
             return Err(ResultCode::OK);
         } else if let Err(e) = cleanup(mem_db) {

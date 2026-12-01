@@ -50,6 +50,7 @@ pub fn as_ordered(
     }
 
     if let Err(_) = db.exec_safe("SAVEPOINT as_ordered;") {
+        context.result_error("failed to start as_ordered savepoint");
         return;
     }
 
@@ -59,14 +60,14 @@ pub fn as_ordered(
         .collect::<Vec<_>>();
     // 2. set up triggers to allow for append and pre-pend insertions
     if let Err(_) = create_pend_trigger(db, table, order_by_column, &collection_column_names) {
-        let _ = db.exec_safe("ROLLBACK;");
+        undo_own_savepoint(db, "as_ordered");
         context.result_error("Failed creating triggers for the base table");
         return;
     }
 
     if let Err(_) = create_simple_move_trigger(db, table, order_by_column, &collection_column_names)
     {
-        let _ = db.exec_safe("ROLLBACK;");
+        undo_own_savepoint(db, "as_ordered");
         context.result_error("Failed creating simple move trigger");
         return;
     }
@@ -75,12 +76,31 @@ pub fn as_ordered(
     if let Err(_) =
         create_fract_view_and_view_triggers(db, table, order_by_column, &collection_column_names)
     {
-        let _ = db.exec_safe("ROLLBACK;");
+        undo_own_savepoint(db, "as_ordered");
         context.result_error("Failed creating view for the base table");
         return;
     }
 
-    let _ = db.exec_safe("RELEASE as_ordered;");
+    if let Err(rc) = db.exec_safe("RELEASE as_ordered;") {
+        undo_own_savepoint(db, "as_ordered");
+        context.result_error("failed to release as_ordered savepoint");
+        context.result_error_code(rc);
+    }
+}
+
+// Undo only this function's savepoint, never the caller's transaction: the same rule as
+// `undo_own_savepoint` in crsql_core (core/rs/core/src/lib.rs), copied because this crate does not
+// depend on that one. Stock ran a bare ROLLBACK here (discarding the caller's earlier writes) and
+// ignored a failed RELEASE (leaving the connection in a transaction it never opened). A full
+// ROLLBACK only when ROLLBACK TO worked but RELEASE failed: then the savepoint is the outermost one,
+// this function's own transaction.
+fn undo_own_savepoint(db: *mut sqlite3, name: &str) {
+    if db.exec_safe(&format!("ROLLBACK TO {}", name)).is_err() {
+        return;
+    }
+    if db.exec_safe(&format!("RELEASE {}", name)).is_err() {
+        let _ = db.exec_safe("ROLLBACK");
+    }
 }
 
 fn table_has_all_columns(
