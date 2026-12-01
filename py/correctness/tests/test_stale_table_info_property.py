@@ -22,9 +22,10 @@ across other statements; the named tests cover the open read.
 
 The fork README documents two sequences as not covered; both need plain DDL to land the schema counter on exactly a
 stored value. The model flags a sequence that enters either shape, and a failure in a flagged sequence is rejected
-(counted as a Hypothesis event), not reported, so a search finds new bugs instead of stopping at a known one. The
-flags are deliberately narrow: (a) plain DDL after a ROLLBACK TO that undid a CRR change in the same transaction;
-(b) plain DDL that is itself undone, after an earlier undone CRR change.
+(counted as a Hypothesis event), not reported, so a search finds new bugs instead of stopping at a known one. Both
+conditions are needed: the sequence has one of the two shapes, (a) plain DDL after a ROLLBACK TO that undid a CRR
+change in the same transaction, or (b) plain DDL that is itself undone, after an earlier undone CRR change; AND the
+schema counter, read after every operation, actually returned to a value already seen over a different CRR schema.
 """
 import os
 import shutil
@@ -95,6 +96,18 @@ class Model:
         self.undone_crr_change = False  # some rollback has undone a CRR change
         self.undone_crr_change_in_tx = False  # ...inside the open transaction, by ROLLBACK TO
         self.residual = False
+        self.seen = {}  # schema counter value -> the CRR schemas observed at that value
+        self.collision = False  # the counter returned to a value seen over a different CRR schema
+
+    def observe(self, conn):
+        """Records the counter and the CRR schema; a value seen before with a different CRR schema is the
+        collision both documented residuals need."""
+        value = conn.execute("PRAGMA schema_version").fetchone()[0]
+        key = tuple(sorted((t, tuple(cs)) for t, cs in self.schema.items()))
+        keys = self.seen.setdefault(value, set())
+        if keys and key not in keys:
+            self.collision = True
+        keys.add(key)
 
     def name(self, prefix):
         self.names += 1
@@ -183,6 +196,10 @@ def run_sequence(path, steps, log, m):
         return seq[n % len(seq)]
 
     def leaf(conn, op):
+        leaf_op(conn, op)
+        m.observe(conn)
+
+    def leaf_op(conn, op):
         kind = op[0]
         n = op[1] if len(op) > 1 else 0
         who = name_of(conn)
@@ -265,6 +282,7 @@ def run_sequence(path, steps, log, m):
                     log.append(f"A: ROLLBACK TO {sp}")
                     a.execute(f"ROLLBACK TO {sp}")
                     m.rollback_to()
+                    m.observe(a)
                 log.append(f"A: RELEASE {sp}")
                 a.execute(f"RELEASE {sp}")
                 m.release()
@@ -291,6 +309,7 @@ def run_sequence(path, steps, log, m):
                     a.execute("RELEASE alter_crr")
                     m.rollback_to()
                     m.release()
+                    m.observe(a)
             else:
                 leaf(a, op)
 
@@ -304,6 +323,7 @@ def run_sequence(path, steps, log, m):
             log.append(f"A: {end.upper()}")
             a.execute(end.upper())
             m.commit() if end == "commit" else m.rollback()
+            m.observe(a)
         elif step[0] == "B_tx":
             _, ops, end = step
             log.append("B: BEGIN")
@@ -314,6 +334,7 @@ def run_sequence(path, steps, log, m):
             log.append(f"B: {end.upper()}")
             b.execute(end.upper())
             m.commit() if end == "commit" else m.rollback()
+            m.observe(b)
         elif step[0] == "A":
             leaf(a, step[1])
         else:
@@ -382,7 +403,7 @@ def test_random_sequences_keep_every_clock_entry_right(steps):
         try:
             run_sequence(path, steps, log, m)
         except (sqlite3.Error, AssertionError) as e:
-            if m.residual:
+            if m.residual and m.collision:
                 # One of the two shapes the fork README documents as not covered: not a new bug.
                 event("failed inside a documented residual")
                 reject()

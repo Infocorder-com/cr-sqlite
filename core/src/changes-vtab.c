@@ -46,7 +46,14 @@ static int changesConnect(sqlite3 *db, void *pAux, int argc,
   rc = crsql_ensure_table_infos_are_up_to_date(db, pNew->pExtData,
                                                &(*ppVtab)->zErrMsg);
   if (rc != SQLITE_OK) {
-    *pzErr = sqlite3_mprintf("Could not update table infos");
+    // Pass the check's message on, and free it before the vtab it hangs on.
+    if (pNew->base.zErrMsg != 0) {
+      *pzErr = sqlite3_mprintf("Could not update table infos: %s",
+                               pNew->base.zErrMsg);
+      sqlite3_free(pNew->base.zErrMsg);
+    } else {
+      *pzErr = sqlite3_mprintf("Could not update table infos");
+    }
     sqlite3_free(pNew);
     return rc;
   }
@@ -90,7 +97,11 @@ static int changesCrsrFinalize(crsql_Changes_cursor *crsr) {
   int rc = SQLITE_OK;
   rc += sqlite3_finalize(crsr->pChangesStmt);
   crsr->pChangesStmt = 0;
-  if (crsr->pRowStmt != 0) {
+  // The row statement belongs to the table info cache. After crsql_finalize
+  // (run by the close hook, or called directly) those statements are already
+  // finalized, and resetting one would touch freed memory; crsql_finalize
+  // clears pPragmaSchemaVersionStmt, which marks that it has run.
+  if (crsr->pRowStmt != 0 && crsr->pTab->pExtData->pPragmaSchemaVersionStmt != 0) {
     rc += sqlite3_clear_bindings(crsr->pRowStmt);
     rc += sqlite3_reset(crsr->pRowStmt);
   }

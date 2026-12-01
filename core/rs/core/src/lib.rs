@@ -111,15 +111,38 @@ fn as_table_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::v
 
     if let Err(_) = crsql_as_table_impl(db, table) {
         ctx.result_error("failed to downgrade the crr");
-        if let Err(_) = db.exec_safe("ROLLBACK") {
-            // fine.
-        }
+        undo_own_savepoint(db, "as_table");
         return;
     }
 
-    if let Err(_) = db.exec_safe("RELEASE as_table;") {
-        // fine
+    if !release_own_savepoint(db, "as_table") {
+        ctx.result_error("failed to release as_table savepoint");
     }
+}
+
+// A schema function's own savepoint (`as_crr`, `as_table`, `alter_crr`) must never take the caller's
+// transaction with it, nor leave one open that the caller never began (**Write-Path-Only Flag**
+// change; stock ran a bare ROLLBACK, and ignored a failed RELEASE in `crsql_as_table`).
+//
+// Undo: roll back to the savepoint and release it, keeping the caller's earlier writes. Falls back
+// to a full ROLLBACK, as stock did, when the savepoint does not exist or cannot be released.
+fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
+    let undone = db.exec_safe(&format!("ROLLBACK TO {}", name)).is_ok()
+        && db.exec_safe(&format!("RELEASE {}", name)).is_ok();
+    if !undone {
+        let _ = db.exec_safe("ROLLBACK");
+    }
+}
+
+// Release: when the savepoint is the outermost one (the function was called in autocommit), the
+// RELEASE is a commit and can fail with SQLITE_BUSY; then undo it, so no transaction stays open.
+// Returns whether the work was kept.
+fn release_own_savepoint(db: *mut sqlite::sqlite3, name: &str) -> bool {
+    if db.exec_safe(&format!("RELEASE {}", name)).is_ok() {
+        return true;
+    }
+    undo_own_savepoint(db, name);
+    false
 }
 
 fn crsql_as_table_impl(db: *mut sqlite::sqlite3, table: &str) -> Result<ResultCode, ResultCode> {
@@ -1057,12 +1080,11 @@ unsafe fn as_crr_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqli
     if rc != ResultCode::OK as c_int {
         sqlite::result_error(ctx, err_msg, -1);
         sqlite::result_error_code(ctx, rc);
-        let _ = db.exec_safe("ROLLBACK");
+        undo_own_savepoint(db, "as_crr");
         return;
     }
 
-    let rc = db.exec_safe("RELEASE as_crr");
-    if rc.is_err() {
+    if !release_own_savepoint(db, "as_crr") {
         ctx.result_error("failed to release as_crr savepoint");
         return;
     }
@@ -1114,7 +1136,7 @@ unsafe fn begin_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut
     let rc = remove_crr_triggers_if_exist(db, table_name);
     if rc.is_err() {
         sqlite::result_error_code(ctx, rc.unwrap_err() as c_int);
-        let _ = db.exec_safe("ROLLBACK");
+        undo_own_savepoint(db, "alter_crr");
         return;
     }
     ctx.result_text_static("OK");
@@ -1204,11 +1226,7 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
         // `crsql_begin_alter`) or cannot be released: when `alter_crr` is the outermost savepoint
         // (begun in autocommit), RELEASE is a commit and can fail with SQLITE_BUSY, which would
         // otherwise leave the connection inside a transaction it never opened, holding the lock.
-        let undone = db.exec_safe("ROLLBACK TO alter_crr").is_ok()
-            && db.exec_safe("RELEASE alter_crr").is_ok();
-        if !undone {
-            let _ = db.exec_safe("ROLLBACK");
-        }
+        undo_own_savepoint(db, "alter_crr");
         return;
     }
 }

@@ -619,6 +619,7 @@ def test_a_commit_alter_that_cannot_commit_leaves_no_transaction_open(tmp_path):
     a = connect(path)
     a.isolation_level = None
     a.execute("PRAGMA journal_mode = DELETE")
+    a.execute("PRAGMA busy_timeout = 0")  # fail at once on the reader's lock, not after 5 s
     a.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
     a.execute("SELECT crsql_as_crr('t')")
     a.execute("INSERT INTO t VALUES (1, 'one')")
@@ -640,3 +641,128 @@ def test_a_commit_alter_that_cannot_commit_leaves_no_transaction_open(tmp_path):
     close(other)
     assert [r[1] for r in a.execute("PRAGMA table_info(t)")] == ["id", "a"]
     close(a)
+
+
+def test_a_failed_schema_function_keeps_the_callers_earlier_writes(tmp_path):
+    # Found by the sixth review; stock fails it too. crsql_as_table fails while a crsql_changes read
+    # holds its clock table, and its error path ran a bare ROLLBACK: the caller's earlier insert was
+    # gone and its COMMIT reported "no transaction is active".
+    a, b = open_pair(tmp_path)
+    add_crr(a, "u")
+    a.execute("BEGIN")
+    a.execute("INSERT INTO t VALUES (2, 'keep me')")
+    a.execute("INSERT INTO u VALUES (1, 'x')")
+    cur = a.execute("SELECT * FROM crsql_changes")
+    cur.fetchone()
+    with pytest.raises(Exception):
+        a.execute("SELECT crsql_as_table('u')").fetchall()
+    assert a.in_transaction, "the caller's transaction was rolled back"
+    cur.fetchall()
+    cur.close()
+    a.execute("COMMIT")
+    assert a.execute("SELECT a FROM t WHERE id = 2").fetchone() == ("keep me",)
+    close_all(a, b)
+
+
+@pytest.mark.parametrize("fn", ["as_crr", "as_table"])
+def test_a_schema_function_that_cannot_commit_leaves_no_transaction_open(tmp_path, fn):
+    # Found by the sixth review; stock fails it too. Called in autocommit in rollback-journal mode,
+    # the function's own savepoint is the outermost, so its RELEASE is a commit and fails with
+    # SQLITE_BUSY while another connection reads. That must not leave the connection inside a
+    # transaction it never opened, holding the lock (crsql_as_table even reported success).
+    import sqlite3
+
+    path = str(tmp_path / "strand.db")
+    a = connect(path)
+    a.isolation_level = None
+    a.execute("PRAGMA journal_mode = DELETE")
+    a.execute("PRAGMA busy_timeout = 0")  # fail at once on the reader's lock, not after 5 s
+    a.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    a.execute("SELECT crsql_as_crr('t')")
+    a.execute("CREATE TABLE u (id PRIMARY KEY NOT NULL, v)")
+    a.execute("CREATE TABLE plain (x)")
+    a.execute("INSERT INTO plain VALUES (1), (2)")
+    reader = sqlite3.connect(path, isolation_level=None, timeout=0)
+    cur = reader.execute("SELECT x FROM plain")
+    cur.fetchone()
+
+    sql = {"as_crr": "SELECT crsql_as_crr('u')", "as_table": "SELECT crsql_as_table('t')"}[fn]
+    with pytest.raises(Exception):
+        a.execute(sql).fetchall()
+    assert not a.in_transaction, "the failed call left a transaction open"
+
+    cur.fetchall()
+    reader.close()
+    other = sqlite3.connect(path, isolation_level=None, timeout=0)
+    other.execute("INSERT INTO plain VALUES (9)")
+    other.close()
+    close(a)
+
+
+CLOSE_SCRIPT = r"""
+import gc, sys
+sys.path.insert(0, sys.argv[3])
+from crsql_correctness import connect
+a = connect(sys.argv[1])
+a.isolation_level = None
+a.execute("PRAGMA journal_mode = WAL")
+a.execute("CREATE TABLE t0 (id PRIMARY KEY NOT NULL, c0)")
+a.execute("SELECT crsql_as_crr('t0')")
+for i in range(5):
+    a.execute("INSERT INTO t0 VALUES (?, ?)", (i, "x"))
+a.execute("BEGIN")
+cur = a.execute("SELECT * FROM crsql_changes")
+cur.fetchone()
+variant = sys.argv[2]
+if variant == "close":
+    a.close(); del cur; gc.collect()
+elif variant == "finalize_close":
+    a.execute("SELECT crsql_finalize()"); a.close(); del cur; gc.collect()
+elif variant == "finalize_then_cursor":
+    a.execute("SELECT crsql_finalize()")
+    try:
+        cur.fetchall()
+    except Exception:
+        pass
+    del cur; gc.collect(); a.close()
+elif variant == "del_conn_first":
+    del a; gc.collect(); del cur; gc.collect()
+print("survived")
+"""
+
+
+@pytest.mark.parametrize("variant", ["close", "finalize_close", "finalize_then_cursor", "del_conn_first"])
+def test_closing_or_finalizing_with_a_changes_read_open_does_not_crash(tmp_path, variant):
+    # Found by the sixth review; stock crashes too. crsql_finalize (which the close hook runs)
+    # finalizes the cached statements, and the open read then reset one of them. In a child
+    # process, so a crash fails the test.
+    import os, subprocess, sys
+    import crsql_correctness
+
+    src = os.path.dirname(os.path.dirname(crsql_correctness.__file__))
+    script = tmp_path / "close.py"
+    script.write_text(CLOSE_SCRIPT)
+    proc = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "c.db"), variant, src],
+        capture_output=True, text=True, timeout=60, cwd=os.getcwd(),
+    )
+    assert proc.returncode == 0 and "survived" in proc.stdout, (
+        f"child exited {proc.returncode}: {proc.stdout}{proc.stderr}"
+    )
+
+
+def test_a_refused_write_reports_why(tmp_path):
+    # The refusal's message must reach the caller through the write path, not only a result code.
+    a, b = open_pair(tmp_path)
+    for i in range(10, 20):  # enough rows that the read below stays open (sqlite3 reads one ahead)
+        a.execute("INSERT INTO t VALUES (?, 'r')", (i,))
+    a.execute("BEGIN")
+    cur = a.execute("SELECT * FROM crsql_changes")
+    cur.fetchone()
+    add_crr(a, "u")
+    with pytest.raises(Exception) as e:
+        a.execute("INSERT INTO t VALUES (2, 'two')")
+    assert "schema changed while a crsql_changes read is open" in str(e.value), str(e.value)
+    cur.close()
+    a.execute("ROLLBACK")
+    close_all(a, b)

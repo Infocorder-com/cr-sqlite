@@ -433,8 +433,11 @@ unsafe fn merge_insert(
 
     let rc = ensure_table_infos_for_write(db, (*tab).pExtData, errmsg);
     if rc != ResultCode::OK as i32 {
-        let err = CString::new("Failed to update CRR table information")?;
-        *errmsg = err.into_raw();
+        // Keep the check's own message if it set one (overwriting it leaked it).
+        if (*errmsg).is_null() {
+            let err = CString::new("Failed to update CRR table information")?;
+            *errmsg = err.into_raw();
+        }
         return Err(ResultCode::ERROR);
     }
 

@@ -39,9 +39,17 @@ where
 
     let rc = ensure_table_infos_for_write(ctx.db_handle(), ext_data, outer_err);
     if rc != ResultCode::OK as c_int {
+        // Pass the check's own message on (for example the refusal while a crsql_changes read is
+        // open), and free it: it was allocated for us.
+        let detail = if inner_err.is_null() {
+            format!("result code {}", rc)
+        } else {
+            let owned = unsafe { alloc::ffi::CString::from_raw(inner_err) };
+            owned.to_string_lossy().into_owned()
+        };
         return Err(format!(
             "failed to ensure table infos are up to date: {}",
-            rc
+            detail
         ));
     }
 

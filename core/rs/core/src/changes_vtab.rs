@@ -35,9 +35,11 @@ fn changes_crsr_finalize(crsr: *mut crsql_Changes_cursor) -> c_int {
             Err(rc) => rc as c_int,
         };
         (*crsr).pChangesStmt = null_mut();
-        let reset_rc = reset_cached_stmt((*crsr).pRowStmt);
-        match reset_rc {
-            Ok(r) | Err(r) => rc += r as c_int,
+        if !ext_data_finalized((*(*crsr).pTab).pExtData) {
+            let reset_rc = reset_cached_stmt((*crsr).pRowStmt);
+            match reset_rc {
+                Ok(r) | Err(r) => rc += r as c_int,
+            }
         }
         (*crsr).pRowStmt = null_mut();
         (*crsr).dbVersion = crate::consts::MIN_POSSIBLE_DB_VERSION;
@@ -324,7 +326,11 @@ unsafe fn changes_filter(
     // The row statement belongs to the cached table list, which the check below may replace;
     // release it first, as `changes_next` does (**Write-Path-Only Flag**, `tableinfo.rs`).
     if !(*cursor).pRowStmt.is_null() {
-        let rc = reset_cached_stmt((*cursor).pRowStmt);
+        let rc = if ext_data_finalized((*(*cursor).pTab).pExtData) {
+            Ok(ResultCode::OK)
+        } else {
+            reset_cached_stmt((*cursor).pRowStmt)
+        };
         (*cursor).pRowStmt = null_mut();
         rc?;
     }
@@ -388,7 +394,11 @@ unsafe fn changes_next(
     }
 
     if !(*cursor).pRowStmt.is_null() {
-        let rc = reset_cached_stmt((*cursor).pRowStmt);
+        let rc = if ext_data_finalized((*(*cursor).pTab).pExtData) {
+            Ok(ResultCode::OK)
+        } else {
+            reset_cached_stmt((*cursor).pRowStmt)
+        };
         (*cursor).pRowStmt = null_mut();
         rc?;
     }
@@ -656,4 +666,12 @@ pub extern "C" fn crsql_changes_rollback_to(vtab: *mut sqlite::vtab, _: c_int) -
 
     ordinals.clear();
     ResultCode::OK as c_int
+}
+
+// A cursor's row statement belongs to the table info cache. After `crsql_finalize` (run by the
+// close hook, or called directly) those statements are already finalized, and resetting one would
+// touch freed memory. `crsql_finalize` clears `pPragmaSchemaVersionStmt`, which marks that it has run
+// (`changesCrsrFinalize` in changes-vtab.c checks the same).
+unsafe fn ext_data_finalized(ext_data: *mut crate::c::crsql_ExtData) -> bool {
+    (*ext_data).pPragmaSchemaVersionStmt.is_null()
 }
