@@ -1462,7 +1462,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 ### Verification (upstream, Linux, so far)
 
 `make test` green; `make valgrind-strict` 0 errors, 0 bytes in use at exit; the core crate's layout tests pass;
-`py/correctness` 352 passed, including `tests/test_stale_table_info.py` (31 cases) and the randomized
+`py/correctness` 353 passed, including `tests/test_stale_table_info.py` (32 cases) and the randomized
 `tests/test_stale_table_info_property.py`, which fails on the original code and on each earlier commit of this
 change and passed 20,000 fresh sequences on the final revision; `make static` builds, and the token is in the
 static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS

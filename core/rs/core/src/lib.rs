@@ -1192,7 +1192,7 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
         let error_str = if !err_msg.is_null() {
             unsafe { CStr::from_ptr(err_msg).to_string_lossy() }
         } else {
-            Cow::Borrowed("no detail")
+            Cow::Owned(format!("result code {}", rc))
         };
         ctx.result_error(&format!(
             "failed compacting tables post alteration: {}",
@@ -1200,10 +1200,13 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
         ));
         // Undo only the alteration (`crsql_begin_alter`'s savepoint), not the caller's whole
         // transaction: its earlier writes stay, and the caller decides. Falls back to a full
-        // ROLLBACK when that savepoint does not exist (no `crsql_begin_alter`).
-        if db.exec_safe("ROLLBACK TO alter_crr").is_ok() {
-            let _ = db.exec_safe("RELEASE alter_crr");
-        } else {
+        // ROLLBACK, as stock cr-sqlite always did, when that savepoint does not exist (no
+        // `crsql_begin_alter`) or cannot be released: when `alter_crr` is the outermost savepoint
+        // (begun in autocommit), RELEASE is a commit and can fail with SQLITE_BUSY, which would
+        // otherwise leave the connection inside a transaction it never opened, holding the lock.
+        let undone = db.exec_safe("ROLLBACK TO alter_crr").is_ok()
+            && db.exec_safe("RELEASE alter_crr").is_ok();
+        if !undone {
             let _ = db.exec_safe("ROLLBACK");
         }
         return;

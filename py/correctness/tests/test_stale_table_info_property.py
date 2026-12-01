@@ -19,13 +19,19 @@ and its own transactions (committed or rolled back), between A's transactions (B
 
 Not generated: merges (`INSERT INTO crsql_changes`), deletes, automigrate, and a `crsql_changes` read kept open
 across other statements; the named tests cover the open read.
+
+The fork README documents two sequences as not covered; both need plain DDL to land the schema counter on exactly a
+stored value. The model flags a sequence that enters either shape, and a failure in a flagged sequence is rejected
+(counted as a Hypothesis event), not reported, so a search finds new bugs instead of stopping at a known one. The
+flags are deliberately narrow: (a) plain DDL after a ROLLBACK TO that undid a CRR change in the same transaction;
+(b) plain DDL that is itself undone, after an earlier undone CRR change.
 """
 import os
 import shutil
 import sqlite3
 import tempfile
 
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, event, given, reject, settings, strategies as st
 
 from crsql_correctness import connect, close
 
@@ -76,16 +82,19 @@ STEP = st.one_of(
 
 
 class Model:
-    """The schema and the writes, with what a rollback undoes."""
+    """The schema and the writes, with what a rollback undoes, and whether the sequence has entered one of
+    the two shapes the fork README documents as not covered (`residual`)."""
 
     def __init__(self):
         self.schema = {"t0": ["c0"]}  # table -> value columns (pk is always `id`)
         self.writes = []  # committed: (table, id, column), one entry per write of that cell
         self.next_id = 1
         self.names = 0
-        self.tx = None  # A's open transaction: a stack of frames
+        self.tx = None  # the open transaction: a stack of frames {schema, pending, plain}
         self.altering = set()  # tables inside an open alter window: their triggers are gone
-        # A frame: (schema copy at its start, pending writes since its start)
+        self.undone_crr_change = False  # some rollback has undone a CRR change
+        self.undone_crr_change_in_tx = False  # ...inside the open transaction, by ROLLBACK TO
+        self.residual = False
 
     def name(self, prefix):
         self.names += 1
@@ -94,32 +103,56 @@ class Model:
     def snapshot(self):
         return {t: list(cs) for t, cs in self.schema.items()}
 
+    def frame(self):
+        return {"schema": self.snapshot(), "pending": [], "plain": False}
+
     def begin(self):
-        self.tx = [(self.snapshot(), [])]
+        self.tx = [self.frame()]
+        self.undone_crr_change_in_tx = False
 
     def savepoint(self):
-        self.tx.append((self.snapshot(), []))
+        self.tx.append(self.frame())
+
+    def plain_ddl(self):
+        if self.tx:
+            self.tx[-1]["plain"] = True
+        # Residual (a): plain DDL after a ROLLBACK TO that undid a CRR change in this transaction.
+        if self.tx and self.undone_crr_change_in_tx:
+            self.residual = True
+
+    def _undo(self, frames, schema):
+        # Residual (b): plain DDL that is itself undone, after an earlier undone CRR change.
+        if self.undone_crr_change and any(f["plain"] for f in frames):
+            self.residual = True
+        if schema != self.schema:
+            self.undone_crr_change = True
+            return True
+        return False
 
     def rollback_to(self):
-        schema, _ = self.tx[-1]
-        self.schema = {t: list(cs) for t, cs in schema.items()}
-        self.tx[-1] = (self.snapshot(), [])
+        top = self.tx[-1]
+        if self._undo([top], top["schema"]):
+            self.undone_crr_change_in_tx = True
+        self.schema = {t: list(cs) for t, cs in top["schema"].items()}
+        self.tx[-1] = self.frame()
 
     def release(self):
-        _, pending = self.tx.pop()
-        self.tx[-1][1].extend(pending)
+        top = self.tx.pop()
+        self.tx[-1]["pending"].extend(top["pending"])
+        self.tx[-1]["plain"] = self.tx[-1]["plain"] or top["plain"]
 
     def commit(self):
-        for _, pending in self.tx:
-            self.writes.extend(pending)
+        for f in self.tx:
+            self.writes.extend(f["pending"])
         self.tx = None
 
     def rollback(self):
-        self.schema = self.tx[0][0]
+        self._undo(self.tx, self.tx[0]["schema"])
+        self.schema = self.tx[0]["schema"]
         self.tx = None
 
     def record(self, table, row_id, columns):
-        target = self.tx[-1][1] if self.tx else self.writes
+        target = self.tx[-1]["pending"] if self.tx else self.writes
         for c in columns:
             target.append((table, row_id, c))
 
@@ -139,8 +172,7 @@ def open_conn(path):
     return c
 
 
-def run_sequence(path, steps, log):
-    m = Model()
+def run_sequence(path, steps, log, m):
     a = open_conn(path)
     b = open_conn(path)
 
@@ -218,6 +250,7 @@ def run_sequence(path, steps, log):
                 table = m.name("plain")
                 log.append(f"{who}: CREATE TABLE {table} (x)")
                 conn.execute(f"CREATE TABLE {table} (x)")
+            m.plain_ddl()
 
     def block(ops):
         for op in ops:
@@ -326,14 +359,14 @@ def check(path, m, a, log):
 steps_strategy = st.lists(STEP, min_size=1, max_size=8)
 
 
-# The default run is the same 1,500 sequences every time (a regression guard, stable in CI). To search
+# The default run is the same 5,000 sequences every time (a regression guard, stable in CI). To search
 # for new ones, set STALE_TABLE_INFO_EXAMPLES, which also draws fresh sequences on each run:
 #   STALE_TABLE_INFO_EXAMPLES=20000 python -m pytest tests/test_stale_table_info_property.py
 EXPLORE = int(os.environ.get("STALE_TABLE_INFO_EXAMPLES", "0"))
 
 
 @settings(
-    max_examples=EXPLORE or 1500,
+    max_examples=EXPLORE or 5000,
     deadline=None,
     derandomize=not EXPLORE,
     suppress_health_check=[HealthCheck.too_slow],
@@ -343,11 +376,16 @@ def test_random_sequences_keep_every_clock_entry_right(steps):
     d = tempfile.mkdtemp(prefix="stale_table_info_")
     path = os.path.join(d, "db.db")
     log = []
+    m = Model()
     try:
         setup_db(path)
         try:
-            run_sequence(path, steps, log)
+            run_sequence(path, steps, log, m)
         except (sqlite3.Error, AssertionError) as e:
+            if m.residual:
+                # One of the two shapes the fork README documents as not covered: not a new bug.
+                event("failed inside a documented residual")
+                reject()
             raise AssertionError(f"{e}\nsequence:\n  " + "\n  ".join(log)) from None
     finally:
         shutil.rmtree(d, ignore_errors=True)

@@ -606,3 +606,37 @@ def test_a_negative_or_maximal_schema_counter_still_detects_a_rolled_back_change
 
     assert cids(a, "t", 2) == {"a", "y"}
     close_all(a, b)
+
+
+def test_a_commit_alter_that_cannot_commit_leaves_no_transaction_open(tmp_path):
+    # Found by the fifth review against an earlier version of this fix; passes on stock. In
+    # rollback-journal mode, crsql_begin_alter in autocommit makes its savepoint the outermost, so
+    # crsql_commit_alter's RELEASE is a commit and fails with SQLITE_BUSY while a reader holds a
+    # shared lock. The failure must not leave the connection inside a transaction it never opened.
+    import sqlite3
+
+    path = str(tmp_path / "busy.db")
+    a = connect(path)
+    a.isolation_level = None
+    a.execute("PRAGMA journal_mode = DELETE")
+    a.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    a.execute("SELECT crsql_as_crr('t')")
+    a.execute("INSERT INTO t VALUES (1, 'one')")
+    reader = sqlite3.connect(path, isolation_level=None, timeout=0)
+
+    a.execute("SELECT crsql_begin_alter('t')")
+    a.execute("ALTER TABLE t ADD COLUMN c")
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM t").fetchall()
+    with pytest.raises(Exception):
+        a.execute("SELECT crsql_commit_alter('t')").fetchall()
+
+    assert not a.in_transaction, "the failed crsql_commit_alter left a transaction open"
+    reader.execute("COMMIT")
+    reader.close()
+    other = connect(path)
+    other.execute("INSERT INTO t (id, a) VALUES (5, 'not blocked')")
+    other.commit()
+    close(other)
+    assert [r[1] for r in a.execute("PRAGMA table_info(t)")] == ["id", "a"]
+    close(a)
