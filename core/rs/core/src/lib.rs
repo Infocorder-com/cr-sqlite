@@ -126,7 +126,7 @@ fn as_table_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::v
 //
 // Undo: roll back to the savepoint and release it, keeping the caller's earlier writes. Falls back
 // to a full ROLLBACK, as stock did, when the savepoint does not exist or cannot be released.
-fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
+pub(crate) fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
     let undone = db.exec_safe(&format!("ROLLBACK TO {}", name)).is_ok()
         && db.exec_safe(&format!("RELEASE {}", name)).is_ok();
     if !undone {
@@ -137,7 +137,7 @@ fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
 // Release: when the savepoint is the outermost one (the function was called in autocommit), the
 // RELEASE is a commit and can fail with SQLITE_BUSY; then undo it, so no transaction stays open.
 // Returns whether the work was kept.
-fn release_own_savepoint(db: *mut sqlite::sqlite3, name: &str) -> bool {
+pub(crate) fn release_own_savepoint(db: *mut sqlite::sqlite3, name: &str) -> bool {
     if db.exec_safe(&format!("RELEASE {}", name)).is_ok() {
         return true;
     }
@@ -1080,6 +1080,10 @@ unsafe fn as_crr_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqli
     if rc != ResultCode::OK as c_int {
         sqlite::result_error(ctx, err_msg, -1);
         sqlite::result_error_code(ctx, rc);
+        // `result_error` copied the message; free ours (it was allocated by `StrRef::set`).
+        if !err_msg.is_null() {
+            drop(alloc::ffi::CString::from_raw(err_msg));
+        }
         undo_own_savepoint(db, "as_crr");
         return;
     }
@@ -1210,9 +1214,11 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
         rc
     };
     if rc != ResultCode::OK as c_int {
-        // TODO: use err_msg
-        let error_str = if !err_msg.is_null() {
-            unsafe { CStr::from_ptr(err_msg).to_string_lossy() }
+        // Our own message if one was set (and free it). Otherwise only the result code is left:
+        // by now SQLite's own message has been replaced (a failed backfill undoes its savepoint).
+        let error_str: Cow<str> = if !err_msg.is_null() {
+            let owned = alloc::ffi::CString::from_raw(err_msg);
+            Cow::Owned(owned.to_string_lossy().into_owned())
         } else {
             Cow::Owned(format!("result code {}", rc))
         };

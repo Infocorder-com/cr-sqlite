@@ -47,9 +47,11 @@ pub fn backfill_table(
         Err(e) => Err(e),
     };
 
+    // Undo only this function's savepoint (a bare ROLLBACK took the caller's whole transaction
+    // with it, through crsql_as_crr and crsql_commit_alter; **Write-Path-Only Flag** change).
     if let Err(e) = result {
         if !no_tx {
-            db.exec_safe("ROLLBACK")?;
+            crate::undo_own_savepoint(db, "backfill");
         }
 
         return Err(e);
@@ -57,7 +59,7 @@ pub fn backfill_table(
 
     if let Err(e) = backfill_missing_columns(db, table, pk_cols, non_pk_cols, is_commit_alter) {
         if !no_tx {
-            db.exec_safe("ROLLBACK")?;
+            crate::undo_own_savepoint(db, "backfill");
         }
 
         return Err(e);

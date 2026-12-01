@@ -25,7 +25,8 @@ stored value. The model flags a sequence that enters either shape, and a failure
 (counted as a Hypothesis event), not reported, so a search finds new bugs instead of stopping at a known one. Both
 conditions are needed: the sequence has one of the two shapes, (a) plain DDL after a ROLLBACK TO that undid a CRR
 change in the same transaction, or (b) plain DDL that is itself undone, after an earlier undone CRR change; AND the
-schema counter, read after every operation, actually returned to a value already seen over a different CRR schema.
+schema counter, read after every operation, then (after the shape) returned to a value already seen over a different
+CRR schema.
 """
 import os
 import shutil
@@ -97,7 +98,7 @@ class Model:
         self.undone_crr_change_in_tx = False  # ...inside the open transaction, by ROLLBACK TO
         self.residual = False
         self.seen = {}  # schema counter value -> the CRR schemas observed at that value
-        self.collision = False  # the counter returned to a value seen over a different CRR schema
+        self.collision = False  # after a residual shape: the counter returned to a value seen over another CRR schema
 
     def observe(self, conn):
         """Records the counter and the CRR schema; a value seen before with a different CRR schema is the
@@ -105,7 +106,8 @@ class Model:
         value = conn.execute("PRAGMA schema_version").fetchone()[0]
         key = tuple(sorted((t, tuple(cs)) for t, cs in self.schema.items()))
         keys = self.seen.setdefault(value, set())
-        if keys and key not in keys:
+        # Only a collision AFTER the sequence entered a residual shape can be that residual's cause.
+        if self.residual and keys and key not in keys:
             self.collision = True
         keys.add(key)
 

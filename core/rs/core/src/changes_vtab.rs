@@ -393,12 +393,17 @@ unsafe fn changes_next(
         return Err(ResultCode::ABORT);
     }
 
+    // After `crsql_finalize` the table info cache is gone; stepping on would prepare new statements
+    // that nothing finalizes before close. Stop the read instead.
+    if ext_data_finalized((*(*cursor).pTab).pExtData) {
+        (*cursor).pRowStmt = null_mut();
+        let err = CString::new("crsql_changes read used after crsql_finalize")?;
+        (*vtab).zErrMsg = err.into_raw();
+        return Err(ResultCode::MISUSE);
+    }
+
     if !(*cursor).pRowStmt.is_null() {
-        let rc = if ext_data_finalized((*(*cursor).pTab).pExtData) {
-            Ok(ResultCode::OK)
-        } else {
-            reset_cached_stmt((*cursor).pRowStmt)
-        };
+        let rc = reset_cached_stmt((*cursor).pRowStmt);
         (*cursor).pRowStmt = null_mut();
         rc?;
     }

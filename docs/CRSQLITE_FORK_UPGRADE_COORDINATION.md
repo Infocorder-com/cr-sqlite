@@ -1438,7 +1438,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5` lacks the sixth review's fixes |
+| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5` and `811ea329` lack later reviews' fixes |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
 | toolchain | unchanged |
@@ -1453,7 +1453,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 - **New error:** a same-connection change to a CRR while a `crsql_changes` read is still open makes the next read
   or write on that connection fail with "the schema changed while a crsql_changes read is open on this connection".
   It used to risk a crash. A failed schema function (`crsql_as_crr`, `crsql_as_table`, `crsql_begin_alter`,
-  `crsql_commit_alter`) undoes only its own savepoint, keeping the caller's earlier writes, and never leaves a
+  `crsql_commit_alter`, `crsql_automigrate`, including the backfill step) undoes only its own savepoint, keeping the caller's earlier writes, and never leaves a
   transaction open that the caller did not begin. Closing a connection or calling `crsql_finalize` with a
   `crsql_changes` read open no longer crashes.
 - **Unchanged:** the on-disk format, the wire format, the public SQL API and the startup shim. The extension data
@@ -1465,7 +1465,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 ### Verification (upstream, Linux, so far)
 
 `make test` green; `make valgrind-strict` 0 errors, 0 bytes in use at exit; the core crate's layout tests pass;
-`py/correctness` 361 passed, including `tests/test_stale_table_info.py` (40 cases) and the randomized
+`py/correctness` 364 passed, including `tests/test_stale_table_info.py` (43 cases) and the randomized
 `tests/test_stale_table_info_property.py`, which fails on the original code and on each earlier commit of this
 change and passed 20,000 fresh sequences on the final revision; `make static` builds, and the token is in the
 static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS

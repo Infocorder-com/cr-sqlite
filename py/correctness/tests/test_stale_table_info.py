@@ -766,3 +766,78 @@ def test_a_refused_write_reports_why(tmp_path):
     cur.close()
     a.execute("ROLLBACK")
     close_all(a, b)
+
+
+def _pks_table_that_raises(c):
+    # A t__crsql_pks table whose inserts fail, so the backfill inside crsql_as_crr or
+    # crsql_commit_alter fails part way (as a constraint error or a full disk would).
+    c.execute("CREATE TRIGGER boom BEFORE INSERT ON t__crsql_pks BEGIN SELECT RAISE(ABORT, 'boom'); END")
+
+
+def test_a_failed_backfill_in_as_crr_keeps_the_callers_earlier_writes(tmp_path):
+    # Found by the seventh review; stock fails it too. The backfill's error path ran a bare
+    # ROLLBACK, so crsql_as_crr took the caller's whole transaction with it.
+    c = connect(str(tmp_path / "bf.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE other (x)")
+    c.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    c.execute("INSERT INTO t VALUES (1, 2)")
+    c.execute('CREATE TABLE "t__crsql_pks" (__crsql_key INTEGER PRIMARY KEY, "id")')
+    _pks_table_that_raises(c)
+    c.execute("BEGIN")
+    c.execute("INSERT INTO other VALUES (42)")
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_as_crr('t')").fetchall()
+    assert c.in_transaction, "the caller's transaction was rolled back"
+    assert c.execute("SELECT x FROM other").fetchall() == [(42,)]
+    c.execute("COMMIT")
+    close(c)
+
+
+def test_a_failed_backfill_in_commit_alter_keeps_the_callers_writes_and_savepoint(tmp_path):
+    # Found by the seventh review; stock fails it too.
+    c = connect(str(tmp_path / "bf.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE other (x)")
+    c.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    c.execute("SELECT crsql_as_crr('t')")
+    c.execute("INSERT INTO t VALUES (1, 2)")
+    _pks_table_that_raises(c)
+    c.execute("BEGIN")
+    c.execute("INSERT INTO other VALUES (42)")
+    c.execute("SAVEPOINT mine")
+    c.execute("INSERT INTO other VALUES (43)")
+    c.execute("SELECT crsql_begin_alter('t')")
+    c.execute("ALTER TABLE t ADD COLUMN b DEFAULT 5")
+    c.execute("INSERT INTO t VALUES (7, 7, 7)")
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_commit_alter('t')").fetchall()
+    assert c.in_transaction, "the caller's transaction was rolled back"
+    c.execute("RELEASE mine")  # the caller's savepoint is still there
+    assert c.execute("SELECT x FROM other ORDER BY x").fetchall() == [(42,), (43,)]
+    c.execute("COMMIT")
+    close(c)
+
+
+def test_a_failed_automigrate_undoes_only_its_own_work(tmp_path):
+    # Found while fixing the seventh review's backfill finding. The desired schema applies, then
+    # fails part way; automigrate returned early and left its savepoint (and the half-applied
+    # schema) open inside the caller's transaction.
+    c = connect(str(tmp_path / "am.db"))
+    c.isolation_level = None
+    c.execute("CREATE TABLE other (x)")
+    c.execute("BEGIN")
+    c.execute("INSERT INTO other VALUES (42)")
+    schema = (
+        "CREATE TABLE other (x); CREATE TABLE zz (id PRIMARY KEY NOT NULL, a); "
+        "SELECT crsql_as_crr('zz'); SELECT crsql_as_crr('nosuch');"
+    )
+    with pytest.raises(Exception):
+        c.execute("SELECT crsql_automigrate(?)", (schema,)).fetchall()
+    assert c.in_transaction
+    assert c.execute("SELECT x FROM other").fetchall() == [(42,)]
+    assert c.execute("SELECT count(*) FROM sqlite_master WHERE name = 'zz'").fetchone()[0] == 0
+    with pytest.raises(Exception):
+        c.execute("RELEASE automigrate_tables")  # no savepoint left behind
+    c.execute("COMMIT")
+    close(c)

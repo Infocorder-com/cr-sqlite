@@ -82,7 +82,8 @@ fn automigrate_impl(
         let migrate_result = migrate_to(local_db, &mem_db);
 
         if let Err(_) = migrate_result {
-            local_db.exec_safe("ROLLBACK")?;
+            // Undo only this function's savepoint, not the caller's transaction.
+            crate::undo_own_savepoint(local_db, "automigrate_tables");
             let mem_db_err_msg = mem_db.errmsg()?;
             ctx.result_error(&mem_db_err_msg);
             ctx.result_error_code(mem_db.errcode());
@@ -93,9 +94,19 @@ fn automigrate_impl(
         }
 
         if !desired_schema.is_empty() {
-            local_db.exec_safe(desired_schema)?;
+            if let Err(e) = local_db.exec_safe(desired_schema) {
+                // Returning here used to leave the savepoint open.
+                crate::undo_own_savepoint(local_db, "automigrate_tables");
+                return Err(e);
+            }
         }
-        local_db.exec_safe("RELEASE automigrate_tables")
+        // As for the other schema functions: a RELEASE that cannot commit is undone rather than
+        // leaving a transaction open that the caller never began.
+        if crate::release_own_savepoint(local_db, "automigrate_tables") {
+            Ok(ResultCode::OK)
+        } else {
+            Err(ResultCode::BUSY)
+        }
     } else {
         ctx.result_error("could not open the temporary migration db");
         ctx.result_error_code(ResultCode::CANTOPEN);
