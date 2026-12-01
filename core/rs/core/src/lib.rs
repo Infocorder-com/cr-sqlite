@@ -85,12 +85,21 @@ use triggers::create_triggers;
 
 pub use debug::debug_log;
 
+// `crsql_as_table` removes a table from the CRRs, which changes the cached list like
+// `crsql_as_crr` does, so it marks the transaction the same way (**Write-Path-Only Flag**,
+// `tableinfo.rs`).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn crsql_as_table(
     ctx: *mut sqlite::context,
     argc: i32,
     argv: *mut *mut sqlite::value,
 ) {
+    as_table_impl(ctx, argc, argv);
+    tableinfo::mark_schema_changed_in_tx(ctx.db_handle(), ctx.user_data() as *mut c::crsql_ExtData);
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+fn as_table_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::value) {
     let args = sqlite::args!(argc, argv);
     let db = ctx.db_handle();
     let table = args[0].text();
@@ -182,22 +191,6 @@ pub extern "C" fn sqlite3_crsqlcore_init(
         return null_mut();
     }
 
-    let rc = db
-        .create_function_v2(
-            "crsql_as_table",
-            1,
-            sqlite::UTF8,
-            None,
-            Some(crsql_as_table),
-            None,
-            None,
-            None,
-        )
-        .unwrap_or(sqlite::ResultCode::ERROR);
-    if rc != ResultCode::OK {
-        return null_mut();
-    }
-
     let rc = unpack_columns_vtab::create_module(db).unwrap_or(sqlite::ResultCode::ERROR);
     if rc != ResultCode::OK {
         return null_mut();
@@ -261,6 +254,26 @@ pub extern "C" fn sqlite3_crsqlcore_init(
     // `crsql_db_version` registration, which hands the ext data to SQLite, is
     // NOT here: it is init's last fallible step, `crsql_register_db_version`,
     // called by `sqlite3_crsqlite_init` after the `crsql_changes` module.
+    // Registered here, after the ext data exists, so it can mark the transaction
+    // (`mark_schema_changed_in_tx`); before the **Write-Path-Only Flag** it was registered with no
+    // user data, earlier in init.
+    let rc = db
+        .create_function_v2(
+            "crsql_as_table",
+            1,
+            sqlite::UTF8,
+            Some(ext_data as *mut c_void),
+            Some(crsql_as_table),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        unsafe { crsql_freeExtData(ext_data) };
+        return null_mut();
+    }
+
     let rc = db
         .create_function_v2(
             "crsql_site_id",
@@ -984,8 +997,8 @@ unsafe extern "C" fn x_crsql_finalize(
  *
  * This allows users to create and modify tables as normal.
  */
-// `crsql_as_crr`, `crsql_begin_alter` and `crsql_commit_alter` change a CRR's schema on this
-// connection, possibly inside a write transaction whose earlier writes set the table info flag; a
+// `crsql_as_crr`, `crsql_begin_alter` and `crsql_commit_alter` (and `crsql_as_table`, above)
+// change a CRR's schema on this connection, possibly inside a write transaction whose earlier writes set the table info flag; a
 // later write in that transaction would trust the old list, and a later `ROLLBACK TO` can undo the
 // change without any hook (**Write-Path-Only Flag**, `tableinfo.rs`). So each marks the transaction
 // when it returns, whether it succeeded or not, and every later write in it compares the schema

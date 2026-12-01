@@ -152,6 +152,18 @@ static void testFetchPragmaSchemaVersion() {
   assert(oldVersion == pExtData->pragmaSchemaVersionForTableInfos);
   assert(didChange == 0);
 
+  // A rolled-back schema change takes the counter back DOWN, and that must count as a change:
+  // the stored value names a schema that no longer exists (e6-table-info-recheck).
+  sqlite3_exec(db, "BEGIN", 0, 0, 0);
+  sqlite3_exec(db, "CREATE TABLE rolled_back (a)", 0, 0, 0);
+  didChange = crsql_fetchPragmaSchemaVersion(db, pExtData, 1);
+  assert(didChange == 1);
+  int inside = pExtData->pragmaSchemaVersionForTableInfos;
+  sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+  didChange = crsql_fetchPragmaSchemaVersion(db, pExtData, 1);
+  assert(didChange == 1);
+  assert(pExtData->pragmaSchemaVersionForTableInfos < inside);
+
   crsql_finalize(pExtData);
   crsql_freeExtData(pExtData);
   crsql_close(db);

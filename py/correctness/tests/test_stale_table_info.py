@@ -8,6 +8,10 @@ After another connection added a column, that write recorded no clock entry for 
 
 Every test uses two connections to one database file, in autocommit mode (`isolation_level=None`),
 so each transaction is exactly the one written here.
+
+Most tests fail on stock cr-sqlite. Some pass there and guard instead against a bug that an earlier
+version of this fix had (each says so): a fix for this cache must keep working in all of them. The
+randomized test in `test_stale_table_info_property.py` searches for sequences none of these name.
 """
 import pytest
 from crsql_correctness import connect, close
@@ -549,3 +553,56 @@ def test_transactions_after_a_schema_change_cost_what_they_did_before(tmp_path):
 
     assert after < 5 * before, f"{after:.3f}s after the alter, {before:.3f}s before"
     close(c)
+
+
+
+def test_downgrading_crrs_in_a_rolled_back_transaction_cannot_hide_a_later_change(tmp_path):
+    # Found by the fourth review against an earlier version of this fix (which did not mark for
+    # crsql_as_table); stock cr-sqlite fails it too. Twice, A downgrades two CRRs, writes and rolls
+    # back; B then adds a column and pads the counter with plain tables to A's value.
+    a, b = open_pair(tmp_path)
+    add_crr(a, "u")
+    add_crr(a, "w")
+    inside = None
+    for i in (1, 2):
+        a.execute("BEGIN")
+        a.execute("SELECT crsql_as_table('u')")
+        a.execute("SELECT crsql_as_table('w')")
+        inside = a.execute(COUNTER).fetchone()[0]
+        a.execute(f"INSERT INTO t VALUES ({10 + i}, 'x')")
+        a.execute("ROLLBACK")
+    add_column(b, "t", "y")
+    pad = 0
+    while b.execute(COUNTER).fetchone()[0] < inside:
+        b.execute(f"CREATE TABLE pad{pad} (x)")
+        pad += 1
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (3, 'three', 'new')")
+    a.execute("INSERT INTO u VALUES (5, 'still a crr')")
+
+    assert cids(a, "t", 3) == {"a", "y"}
+    assert cids(a, "u", 5) == {"v"}
+    close_all(a, b)
+
+
+@pytest.mark.parametrize("start", [-100, 2147483640])
+def test_a_negative_or_maximal_schema_counter_still_detects_a_rolled_back_change(tmp_path, start):
+    # SQLite's schema counter is a 32-bit value and reads as negative from 2^31 on. An earlier
+    # version of this fix encoded "suspect" in the sign of the stored value, which broke for a
+    # negative counter and overflowed at the maximum. Same collision as
+    # test_a_rolled_back_transaction_cannot_hide_a_later_change_by_counter_collision.
+    a, b = open_pair(tmp_path)
+    a.execute(f"PRAGMA schema_version = {start}")
+    a.execute("BEGIN")
+    add_column(a, "t", "x")
+    a.execute("INSERT INTO t (id, a, x) VALUES (5, 'five', 'x5')")
+    inside = a.execute(COUNTER).fetchone()[0]
+    a.execute("ROLLBACK")
+    add_column(b, "t", "y")
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (2, 'two', 'new')")
+
+    assert cids(a, "t", 2) == {"a", "y"}
+    close_all(a, b)

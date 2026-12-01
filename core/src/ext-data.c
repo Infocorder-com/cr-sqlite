@@ -94,6 +94,7 @@ crsql_ExtData *crsql_newExtData(sqlite3 *db) {
   pExtData->rowsImpacted = 0;
   pExtData->updatedTableInfosThisTx = 0;
   pExtData->openChangesCursors = 0;
+  pExtData->tableInfosSuspect = 0;
   crsql_init_table_info_vec(pExtData);
   crsql_init_last_db_versions_map(pExtData);
   crsql_init_ordinal_map(pExtData);
@@ -254,8 +255,7 @@ int crsql_fetchPragmaSchemaVersion(sqlite3 *db, crsql_ExtData *pExtData,
     sqlite3_reset(pExtData->pPragmaSchemaVersionStmt);
     // `!=`, not `>`: a rolled-back schema change takes the counter back down. That alone does
     // not catch a later change that brings it back to the exact value stored, so the stored
-    // value can also be made SUSPECT, encoded as a negative number that never equals the counter
-    // (tableinfo.rs, `make_schema_version_suspect`).
+    // value can also be marked SUSPECT (`tableInfosSuspect`, tableinfo.rs).
     if (which == DB_VERSION_SCHEMA_VERSION) {
       if (version != pExtData->pragmaSchemaVersion) {
         pExtData->pragmaSchemaVersion = version;

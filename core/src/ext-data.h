@@ -54,6 +54,10 @@ struct crsql_ExtData {
   // changesClose). A cursor holds statements that live in the table info cache, so
   // the cache must not be reloaded while another cursor is open (tableinfo.rs).
   int openChangesCursors;
+
+  // 1 when `pragmaSchemaVersionForTableInfos` may name a schema that has since been undone, so the
+  // next check must reload the table info cache even if the counter equals it (tableinfo.rs).
+  int tableInfosSuspect;
 };
 
 crsql_ExtData *crsql_newExtData(sqlite3 *db);

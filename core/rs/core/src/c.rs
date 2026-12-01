@@ -75,6 +75,7 @@ pub struct crsql_ExtData {
     pub timestamp: ::core::ffi::c_ulonglong,
     pub ordinalMap: *mut ::core::ffi::c_void,
     pub openChangesCursors: ::core::ffi::c_int,
+    pub tableInfosSuspect: ::core::ffi::c_int,
 }
 
 #[repr(C)]
@@ -521,6 +522,16 @@ fn bindgen_test_layout_crsql_ExtData() {
             stringify!(crsql_ExtData),
             "::",
             stringify!(openChangesCursors)
+        )
+    );
+    assert_eq!(
+        unsafe { ::core::ptr::addr_of!((*ptr).tableInfosSuspect) as usize - ptr as usize },
+        172usize,
+        concat!(
+            "Offset of field: ",
+            stringify!(crsql_ExtData),
+            "::",
+            stringify!(tableInfosSuspect)
         )
     );
 }

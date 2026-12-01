@@ -14,8 +14,11 @@ connections. This test generates such sequences and checks what must always hold
 A model tracks the schema and the committed writes, including what ROLLBACK and ROLLBACK TO undo. Hypothesis
 shrinks a failing sequence to a short one, printed with the failure.
 
-Connection A runs transactions, savepoints and schema changes. Connection B runs only in autocommit, between A's
-transactions (B would otherwise wait on A's lock).
+Connection A runs transactions, savepoints, alter windows and schema changes. Connection B runs single operations
+and its own transactions (committed or rolled back), between A's transactions (B would otherwise wait on A's lock).
+
+Not generated: merges (`INSERT INTO crsql_changes`), deletes, automigrate, and a `crsql_changes` read kept open
+across other statements; the named tests cover the open read.
 """
 import os
 import shutil
@@ -36,6 +39,7 @@ LEAF = st.one_of(
     st.tuples(st.just("update"), st.integers(0, 255)),
     st.tuples(st.just("add_column"), st.integers(0, 255)),
     st.tuples(st.just("add_crr"), st.integers(0, 255)),
+    st.tuples(st.just("as_table"), st.integers(0, 255)),
     # 1 to 8 plain tables: each moves the schema counter by one, so the search can bring it back to a value a
     # connection stored earlier, over a different schema (the collisions two reviews found by hand).
     # Biased toward 4, 7 and 8 tables: the steps of crsql_begin_alter + ALTER, of a whole column
@@ -64,6 +68,8 @@ BLOCK_OPS = st.recursive(
 )
 STEP = st.one_of(
     st.tuples(st.just("A_tx"), BLOCK_OPS, st.sampled_from(["commit", "rollback"])),
+    # B's own transactions, between A's, so another connection also rolls back.
+    st.tuples(st.just("B_tx"), st.lists(LEAF, min_size=1, max_size=4), st.sampled_from(["commit", "rollback"])),
     st.tuples(st.just("A"), LEAF),
     st.tuples(st.just("B"), LEAF),
 )
@@ -74,7 +80,7 @@ class Model:
 
     def __init__(self):
         self.schema = {"t0": ["c0"]}  # table -> value columns (pk is always `id`)
-        self.writes = []  # committed: (table, id, column)
+        self.writes = []  # committed: (table, id, column), one entry per write of that cell
         self.next_id = 1
         self.names = 0
         self.tx = None  # A's open transaction: a stack of frames
@@ -175,7 +181,10 @@ def run_sequence(path, steps, log):
             table, row_id = pick(rows, n)
             col = pick(m.schema[table], n >> 2)
             log.append(f"{who}: UPDATE {table} SET {col} WHERE id = {row_id}")
-            conn.execute(f"UPDATE {table} SET {col} = ? WHERE id = ?", (f"u{n}", row_id))
+            # A value never written before, so the update always changes the cell (cr-sqlite records
+            # only changed values) and the cell's col_version must rise.
+            m.next_id += 1
+            conn.execute(f"UPDATE {table} SET {col} = ? WHERE id = ?", (f"u{m.next_id}", row_id))
             m.record(table, row_id, [col])
         elif kind == "add_column":
             alterable = sorted(set(m.schema) - m.altering)
@@ -195,6 +204,15 @@ def run_sequence(path, steps, log):
             conn.execute(f"CREATE TABLE {table} (id PRIMARY KEY NOT NULL, {', '.join(cols)})")
             conn.execute(f"SELECT crsql_as_crr('{table}')")
             m.schema[table] = cols
+        elif kind == "as_table":
+            # Downgrade a CRR other than t0 (so one always remains).
+            downgradable = sorted(set(m.schema) - m.altering - {"t0"})
+            if not downgradable:
+                return
+            table = pick(downgradable, n)
+            log.append(f"{who}: crsql_as_table('{table}')")
+            conn.execute(f"SELECT crsql_as_table('{table}')")
+            del m.schema[table]
         elif kind == "plain_ddl":
             for _ in range(1 + n):
                 table = m.name("plain")
@@ -253,6 +271,16 @@ def run_sequence(path, steps, log):
             log.append(f"A: {end.upper()}")
             a.execute(end.upper())
             m.commit() if end == "commit" else m.rollback()
+        elif step[0] == "B_tx":
+            _, ops, end = step
+            log.append("B: BEGIN")
+            b.execute("BEGIN")
+            m.begin()
+            for op in ops:
+                leaf(b, op)
+            log.append(f"B: {end.upper()}")
+            b.execute(end.upper())
+            m.commit() if end == "commit" else m.rollback()
         elif step[0] == "A":
             leaf(a, step[1])
         else:
@@ -277,27 +305,37 @@ def check(path, m, a, log):
         } - set(cols) - {"-1"}
         assert not stray, f"{table}__crsql_clock has entries for columns that do not exist: {stray}"
 
-    missing = []
+    # Every committed write of a cell must have been recorded: the cell has a clock entry, and its
+    # col_version is at least the number of committed writes to it (each changed the value).
+    counts = {}
     for table, row_id, col in m.writes:
-        if table not in m.schema or col not in m.schema[table]:
-            continue
+        if table in m.schema and col in m.schema[table]:
+            counts[(table, row_id, col)] = counts.get((table, row_id, col), 0) + 1
+    missing = []
+    for (table, row_id, col), writes in sorted(counts.items()):
         found = fresh.execute(
-            'SELECT 1 FROM crsql_changes WHERE "table" = ? AND pk = crsql_pack_columns(?) AND cid = ?',
+            'SELECT col_version FROM crsql_changes WHERE "table" = ? AND pk = crsql_pack_columns(?) AND cid = ?',
             (table, row_id, col),
         ).fetchone()
-        if not found:
-            missing.append((table, row_id, col))
-    assert not missing, f"values written with no clock entry: {missing}"
+        if not found or found[0] < writes:
+            missing.append((table, row_id, col, writes, found and found[0]))
+    assert not missing, f"writes with no clock entry, or too low a col_version (cell, writes, col_version): {missing}"
     close(fresh)
 
 
 steps_strategy = st.lists(STEP, min_size=1, max_size=8)
 
 
+# The default run is the same 1,500 sequences every time (a regression guard, stable in CI). To search
+# for new ones, set STALE_TABLE_INFO_EXAMPLES, which also draws fresh sequences on each run:
+#   STALE_TABLE_INFO_EXAMPLES=20000 python -m pytest tests/test_stale_table_info_property.py
+EXPLORE = int(os.environ.get("STALE_TABLE_INFO_EXAMPLES", "0"))
+
+
 @settings(
-    max_examples=1500,
+    max_examples=EXPLORE or 1500,
     deadline=None,
-    derandomize=True,
+    derandomize=not EXPLORE,
     suppress_health_check=[HealthCheck.too_slow],
 )
 @given(steps=steps_strategy)

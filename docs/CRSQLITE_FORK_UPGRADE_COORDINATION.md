@@ -1422,7 +1422,7 @@ refused. What remains:
   databases scanned with silicon_brain's `scripts/scan_crsqlite_merge_bounds.sh` hold nothing the merge
   checks would refuse.
 
-## 15. Table info recheck (`e6-table-info-recheck`) — committed in stages (`b6cfee2b`, `cf8705fb`, `8c175c57`), final revision not yet committed (2026-11-30)
+## 15. Table info recheck (`e6-table-info-recheck`) — committed in stages (`b6cfee2b`, `cf8705fb`, `8c175c57`, `ae1e3ac0`), final revision not yet committed (2026-11-30)
 
 **What it fixes.** The **Stale Table Info Cache** (silicon_brain `SECURITY_FINDINGS.md` item 306): after a read of
 `crsql_changes`, a connection's next write could trust a CRR list another connection had made stale, failing for a
@@ -1438,7 +1438,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Do not pin `b6cfee2b`, `cf8705fb` or `8c175c57`: each has a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one |
+| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Do not pin `b6cfee2b`, `cf8705fb`, `8c175c57` or `ae1e3ac0`: each has a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
 | toolchain | unchanged |
@@ -1454,7 +1454,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
   or write on that connection fail with "the schema changed while a crsql_changes read is open on this connection".
   It used to risk a crash. A refused `crsql_commit_alter` undoes only its own savepoint.
 - **Unchanged:** the on-disk format, the wire format, the public SQL API and the startup shim. The extension data
-  struct gains a field (`openChangesCursors`), internal to the library. A read of `crsql_changes` costs one
+  struct gains two fields (`openChangesCursors`, `tableInfosSuspect`), internal to the library; it stays 176 bytes. A read of `crsql_changes` costs one
   in-memory `PRAGMA schema_version` step more per filter call; ordinary commits and rollbacks cost the same as before
   (measured); a transaction that changed a schema checks the counter per written row, and the first check after it
   reloads the CRR list once.
@@ -1462,7 +1462,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 ### Verification (upstream, Linux, so far)
 
 `make test` green; `make valgrind-strict` 0 errors, 0 bytes in use at exit; the core crate's layout tests pass;
-`py/correctness` 349 passed, including `tests/test_stale_table_info.py` (28 cases) and the randomized
+`py/correctness` 352 passed, including `tests/test_stale_table_info.py` (31 cases) and the randomized
 `tests/test_stale_table_info_property.py`, which fails on the original code and on each earlier commit of this
 change and passed 20,000 fresh sequences on the final revision; `make static` builds, and the token is in the
 static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS
