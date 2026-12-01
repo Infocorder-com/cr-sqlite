@@ -1438,7 +1438,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5`, `811ea329`, `2980ecf8` and `4fefc234` lack later reviews' fixes |
+| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5`, `811ea329`, `2980ecf8`, `4fefc234` and `4b5fb344` lack later reviews' fixes |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
 | toolchain | unchanged |

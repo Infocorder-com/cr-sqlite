@@ -629,10 +629,12 @@ def test_a_commit_alter_that_cannot_commit_leaves_no_transaction_open(tmp_path):
     a.execute("ALTER TABLE t ADD COLUMN c")
     reader.execute("BEGIN")
     reader.execute("SELECT * FROM t").fetchall()
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.Error) as e:
         a.execute("SELECT crsql_commit_alter('t')").fetchall()
 
     assert not a.in_transaction, "the failed crsql_commit_alter left a transaction open"
+    # The RELEASE's own code, so a caller that retries on SQLITE_BUSY can (it was SQLITE_ERROR).
+    assert e.value.sqlite_errorcode == 5, e.value.sqlite_errorcode
     reader.execute("COMMIT")
     reader.close()
     other = connect(path)

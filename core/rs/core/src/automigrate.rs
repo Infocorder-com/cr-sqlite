@@ -82,9 +82,11 @@ fn automigrate_impl(
         let migrate_result = migrate_to(local_db, &mem_db);
 
         if let Err(migrate_rc) = migrate_result {
-            // Report a real error, always. The failure may come from either database, and by now
-            // either may read "not an error" (stock reported mem_db's, so a failure on the local
-            // database came back as a successful result). Read before the undo, which replaces it.
+            // Report a real error, always (stock reported mem_db's, which read "not an error" for a
+            // failure on the local database, so the caller saw a successful result). The local
+            // database's message is used when it still has one, but usually the failing statement
+            // has been finalized by now, which clears it; then the report is migrate_to's result
+            // code. Read before the undo, which replaces it.
             let local_code = local_db.errcode();
             let local_msg = local_db.errmsg().unwrap_or_default();
             // Undo only this function's savepoint, not the caller's transaction.

@@ -126,11 +126,15 @@ fn as_table_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::v
 // change; stock ran a bare ROLLBACK, and ignored a failed RELEASE in `crsql_as_table`).
 //
 // Undo: roll back to the savepoint and release it, keeping the caller's earlier writes. A full
-// ROLLBACK only when the savepoint provably opened the transaction: ROLLBACK TO worked (so it exists)
-// but RELEASE failed, which happens only for the outermost savepoint, the function's own
-// transaction. When ROLLBACK TO fails, the savepoint does not exist, so any open transaction is the
-// caller's and is left alone (stock rolled it back, discarding the caller's writes). Functions that
-// work without a savepoint of their own must not rely on this to undo that work.
+// ROLLBACK only when ROLLBACK TO worked but RELEASE failed, which happens only for the outermost
+// savepoint, the function's own transaction. When ROLLBACK TO fails, the savepoint is normally gone
+// (never opened, or SQLite already rolled the transaction back, as RAISE(ROLLBACK) does), so any open
+// transaction is the caller's and is left alone (stock rolled it back, discarding the caller's
+// writes). ⚠️ Exception, as in stock: while the statement is being interrupted
+// (`sqlite3_interrupt`, or a progress handler that keeps aborting), ROLLBACK TO itself fails although
+// the savepoint exists, so the function's savepoint and partial work stay open; in autocommit that
+// is a transaction the caller never began. Functions that work without a savepoint of their own
+// must not rely on this to undo that work.
 pub(crate) fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
     if db.exec_safe(&format!("ROLLBACK TO {}", name)).is_err() {
         return;
@@ -1228,8 +1232,11 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
     };
 
     let rc = if rc == ResultCode::OK as c_int {
-        db.exec_safe("RELEASE alter_crr")
-            .unwrap_or(ResultCode::ERROR) as c_int
+        // Keep the RELEASE's own code (SQLITE_BUSY, so a caller can retry), not a generic error.
+        match db.exec_safe("RELEASE alter_crr") {
+            Ok(rc) => rc as c_int,
+            Err(rc) => rc as c_int,
+        }
     } else {
         rc
     };
@@ -1246,12 +1253,13 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
             "failed compacting tables post alteration: {}",
             error_str
         ));
-        // Undo only the alteration (`crsql_begin_alter`'s savepoint), not the caller's whole
-        // transaction: its earlier writes stay, and the caller decides. Falls back to a full
-        // ROLLBACK, as stock cr-sqlite always did, when that savepoint does not exist (no
-        // `crsql_begin_alter`) or cannot be released: when `alter_crr` is the outermost savepoint
-        // (begun in autocommit), RELEASE is a commit and can fail with SQLITE_BUSY, which would
-        // otherwise leave the connection inside a transaction it never opened, holding the lock.
+        sqlite::result_error_code(ctx, rc);
+        // Undo this function's own work (`commit_alter`), then the alteration
+        // (`crsql_begin_alter`'s `alter_crr`), never the caller's transaction: its earlier writes
+        // stay, and the caller decides. When `alter_crr` is missing (no `crsql_begin_alter`, or the
+        // caller rolled back past it), only this function's work is undone. When `alter_crr` is the
+        // outermost savepoint (begun in autocommit), its RELEASE is a commit that can fail with
+        // SQLITE_BUSY; the undo then ends that transaction, which the caller never opened.
         undo_own_savepoint(db, "commit_alter");
         undo_own_savepoint(db, "alter_crr");
         return;
