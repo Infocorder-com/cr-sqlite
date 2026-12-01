@@ -1422,15 +1422,15 @@ refused. What remains:
   databases scanned with silicon_brain's `scripts/scan_crsqlite_merge_bounds.sh` hold nothing the merge
   checks would refuse.
 
-## 15. Table info recheck (`e6-table-info-recheck`) — first version committed as `b6cfee2b`, revision not yet committed (2026-11-30)
+## 15. Table info recheck (`e6-table-info-recheck`) — committed in stages (`b6cfee2b`, `cf8705fb`, `8c175c57`), final revision not yet committed (2026-11-30)
 
 **What it fixes.** The **Stale Table Info Cache** (silicon_brain `SECURITY_FINDINGS.md` item 306): after a read of
 `crsql_changes`, a connection's next write could trust a CRR list another connection had made stale, failing for a
 new CRR or silently recording no clock entry for a new column. The fix is the **Write-Path-Only Flag**: only writes
 set and honour the per-transaction "already checked" flag, and only inside a write transaction; reads always compare
-`PRAGMA schema_version`; a transaction that ran `crsql_as_crr` or `crsql_commit_alter` rechecks on every write; the
-stored counter is forgotten after a rollback and after such a transaction commits, because it can return to an old
-value over a different schema; and a reload that would change the list while another `crsql_changes` read is open on
+`PRAGMA schema_version`; a transaction that changed a schema or saw a new counter value rechecks on every write, and
+its stored counter becomes suspect when it ends, because the counter can return to an old value over a different
+schema; and a reload that would change the list while another `crsql_changes` read is open on
 the connection is refused with `SQLITE_ERROR` instead of freeing that read's statements. Fork README change 6;
 mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` → **The Stale Table Info Fix**.
 
@@ -1438,7 +1438,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the revision on top of `b6cfee2b`. ⛔ Do not pin `b6cfee2b` itself: the second review found that it can write a clock entry for a rolled-back column |
+| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Do not pin `b6cfee2b`, `cf8705fb` or `8c175c57`: each has a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
 | toolchain | unchanged |
@@ -1455,13 +1455,15 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
   It used to risk a crash. A refused `crsql_commit_alter` undoes only its own savepoint.
 - **Unchanged:** the on-disk format, the wire format, the public SQL API and the startup shim. The extension data
   struct gains a field (`openChangesCursors`), internal to the library. A read of `crsql_changes` costs one
-  in-memory `PRAGMA schema_version` step more per filter call; writes cost the same, except one check per row after
-  a schema change in the same transaction; the first check after any rollback reads the CRR list again.
+  in-memory `PRAGMA schema_version` step more per filter call; ordinary commits and rollbacks cost the same as before
+  (measured); a transaction that changed a schema checks the counter per written row, and the first check after it
+  reloads the CRR list once.
 
 ### Verification (upstream, Linux, so far)
 
 `make test` green; `make valgrind-strict` 0 errors, 0 bytes in use at exit; the core crate's layout tests pass;
-`py/correctness` 342 passed, including `tests/test_stale_table_info.py` (22 cases; the unfixed code crashes during
-the run, and 6 fail on `b6cfee2b`); `make static` builds, and the token is in the
+`py/correctness` 349 passed, including `tests/test_stale_table_info.py` (28 cases) and the randomized
+`tests/test_stale_table_info_property.py`, which fails on the original code and on each earlier commit of this
+change and passed 20,000 fresh sequences on the final revision; `make static` builds, and the token is in the
 static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS
 and Windows.

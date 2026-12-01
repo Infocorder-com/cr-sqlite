@@ -43,10 +43,10 @@ pub const SHA: &'static str = core::env!("CRSQLITE_COMMIT_SHA");
 //                    write transaction (Write-Path-Only Flag), so a read can no
 //                    longer leave a stale list for the connection's next write
 //                    after another connection changed the schema; a transaction
-//                    that ran `crsql_as_crr` or `crsql_commit_alter` rechecks on
-//                    every write (covering `ROLLBACK TO`); the stored counter is
-//                    forgotten after a rollback (it can return to an old value over
-//                    a different schema); a reload that would change the list while
+//                    that changed a schema or saw a new counter value rechecks on
+//                    every write (covering `ROLLBACK TO`), and its stored counter
+//                    becomes suspect when it ends (the counter can return to an old
+//                    value over a different schema); a reload that would change the list while
 //                    another `crsql_changes` read is open is refused instead of
 //                    freeing its statements.
 //                    README.md, change 6.

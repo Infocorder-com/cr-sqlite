@@ -38,12 +38,25 @@ LEAF = st.one_of(
     st.tuples(st.just("add_crr"), st.integers(0, 255)),
     # 1 to 8 plain tables: each moves the schema counter by one, so the search can bring it back to a value a
     # connection stored earlier, over a different schema (the collisions two reviews found by hand).
-    st.tuples(st.just("plain_ddl"), st.integers(0, 7)),
+    # Biased toward 4, 7 and 8 tables: the steps of crsql_begin_alter + ALTER, of a whole column
+    # add, and of a new CRR, so the counter lands on an old value often enough to be searched.
+    st.tuples(st.just("plain_ddl"), st.one_of(st.sampled_from([3, 6, 7]), st.integers(0, 7))),
 )
 BLOCK_OPS = st.recursive(
     st.lists(LEAF, min_size=1, max_size=4),
     lambda inner: st.lists(
-        st.one_of(LEAF, st.tuples(st.just("savepoint"), inner, st.sampled_from(["release", "rollback_to"]))),
+        st.one_of(
+            LEAF,
+            st.tuples(st.just("savepoint"), inner, st.sampled_from(["release", "rollback_to"])),
+            # crsql_begin_alter, ADD COLUMN, some operations, then crsql_commit_alter ("commit") or an
+            # abandoned alteration, `ROLLBACK TO alter_crr` ("abandon").
+            st.tuples(
+                st.just("alter_window"),
+                st.integers(0, 255),
+                st.lists(LEAF, max_size=3),
+                st.sampled_from(["commit", "abandon"]),
+            ),
+        ),
         min_size=1,
         max_size=4,
     ),
@@ -65,6 +78,7 @@ class Model:
         self.next_id = 1
         self.names = 0
         self.tx = None  # A's open transaction: a stack of frames
+        self.altering = set()  # tables inside an open alter window: their triggers are gone
         # A frame: (schema copy at its start, pending writes since its start)
 
     def name(self, prefix):
@@ -138,7 +152,10 @@ def run_sequence(path, steps, log):
             log.append(f"{who}: read crsql_changes")
             conn.execute("SELECT * FROM crsql_changes").fetchall()
         elif kind == "write":
-            table = pick(sorted(m.schema), n)
+            writable = sorted(set(m.schema) - m.altering)
+            if not writable:
+                return
+            table = pick(writable, n)
             all_cols = m.schema[table]
             # Half the time every column, so the newest one is set often.
             if n & 1:
@@ -152,7 +169,7 @@ def run_sequence(path, steps, log):
             conn.execute(sql, [row_id] + [f"v{row_id}{c}" for c in cols])
             m.record(table, row_id, cols)
         elif kind == "update":
-            rows = [(t, i) for (t, i, _) in m.writes if t in m.schema]
+            rows = [(t, i) for (t, i, _) in m.writes if t in m.schema and t not in m.altering]
             if not rows:
                 return
             table, row_id = pick(rows, n)
@@ -161,7 +178,10 @@ def run_sequence(path, steps, log):
             conn.execute(f"UPDATE {table} SET {col} = ? WHERE id = ?", (f"u{n}", row_id))
             m.record(table, row_id, [col])
         elif kind == "add_column":
-            table = pick(sorted(m.schema), n)
+            alterable = sorted(set(m.schema) - m.altering)
+            if not alterable:
+                return
+            table = pick(alterable, n)
             col = m.name("c")
             log.append(f"{who}: add column {table}.{col}")
             conn.execute(f"SELECT crsql_begin_alter('{table}')")
@@ -197,6 +217,29 @@ def run_sequence(path, steps, log):
                 log.append(f"A: RELEASE {sp}")
                 a.execute(f"RELEASE {sp}")
                 m.release()
+            elif op[0] == "alter_window":
+                _, n, inner, end = op
+                table = pick(sorted(set(m.schema) - m.altering), n)
+                col = m.name("c")
+                log.append(f"A: crsql_begin_alter('{table}'); ALTER TABLE {table} ADD COLUMN {col}")
+                a.execute(f"SELECT crsql_begin_alter('{table}')")
+                m.savepoint()
+                a.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+                m.schema[table].append(col)
+                m.altering.add(table)
+                for leaf_op in inner:
+                    leaf(a, leaf_op)
+                m.altering.discard(table)
+                if end == "commit":
+                    log.append(f"A: crsql_commit_alter('{table}')")
+                    a.execute(f"SELECT crsql_commit_alter('{table}')")
+                    m.release()
+                else:
+                    log.append("A: ROLLBACK TO alter_crr; RELEASE alter_crr")
+                    a.execute("ROLLBACK TO alter_crr")
+                    a.execute("RELEASE alter_crr")
+                    m.rollback_to()
+                    m.release()
             else:
                 leaf(a, op)
 

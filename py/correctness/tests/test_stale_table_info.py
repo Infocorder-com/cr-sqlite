@@ -405,7 +405,8 @@ def test_a_refused_commit_alter_keeps_the_callers_earlier_writes(tmp_path):
     close_all(a, b)
 
 
-def test_a_rolled_back_plain_ddl_transaction_cannot_hide_a_later_change(tmp_path):
+@pytest.mark.parametrize("then", ["read", "write"])
+def test_a_rolled_back_plain_ddl_transaction_cannot_hide_a_later_change(tmp_path, then):
     # No crsql function marks this transaction: A runs plain DDL, reads (storing the raised
     # counter), and rolls back. B then adds a column in exactly as many schema steps, so the
     # counter returns to the value A stored. A's next write must still see the new column.
@@ -421,7 +422,12 @@ def test_a_rolled_back_plain_ddl_transaction_cannot_hide_a_later_change(tmp_path
     a.execute("BEGIN")
     for i in range(steps):
         a.execute(f"CREATE TABLE q{i} (x)")
-    a.execute(READS["scan"]).fetchall()
+    # A write here is the transaction's first, so the write path must keep the mark its own check
+    # set, not overwrite it with "checked".
+    if then == "read":
+        a.execute(READS["scan"]).fetchall()
+    else:
+        a.execute("INSERT INTO t VALUES (9, 'nine')")
     inside = a.execute(COUNTER).fetchone()[0]
     a.execute("ROLLBACK")
     add_column(b, "t", "y")
@@ -449,3 +455,97 @@ def test_a_rolled_back_alter_on_the_same_connection_leaves_crsql_changes_readabl
     fresh = connect(str(tmp_path / "stale.db"))
     assert fresh.execute("SELECT count(*) FROM crsql_changes").fetchone()[0] > 0
     close_all(a, b, fresh)
+
+
+@pytest.mark.parametrize("inside", ["read", "write_other_crr"])
+def test_an_abandoned_alter_leaves_no_stale_list(tmp_path, inside):
+    # Between crsql_begin_alter and an abandoning ROLLBACK TO, a read, or a write to another CRR,
+    # reloads the list with the new column. The write path must not trust it after the rollback.
+    a, b = open_pair(tmp_path)
+    add_crr(a, "u")
+    a.execute("BEGIN")
+    a.execute("INSERT INTO t VALUES (2, 'two')")
+    a.execute("SELECT crsql_begin_alter('t')")
+    a.execute("ALTER TABLE t ADD COLUMN x")
+    if inside == "read":
+        a.execute("SELECT count(*) FROM crsql_changes").fetchall()
+    else:
+        a.execute("INSERT INTO u VALUES (1, 'u1')")
+    a.execute("ROLLBACK TO alter_crr")
+    a.execute("RELEASE alter_crr")
+    a.execute("INSERT INTO t VALUES (3, 'three')")
+    a.execute("COMMIT")
+
+    assert cids(a, "t", 3) == {"a"}
+    assert a.execute("SELECT count(*) FROM t__crsql_clock WHERE col_name = 'x'").fetchone()[0] == 0
+    fresh = connect(str(tmp_path / "stale.db"))
+    assert fresh.execute("SELECT count(*) FROM crsql_changes").fetchone()[0] > 0
+    close_all(a, b, fresh)
+
+
+def test_plain_ddl_undone_by_rollback_to_then_committed_cannot_hide_a_later_change(tmp_path):
+    # A stores the counter raised by plain DDL inside a savepoint, undoes the DDL with ROLLBACK TO
+    # and commits. B then adds a column in as many steps, so the counter returns to A's value.
+    probe = connect(str(tmp_path / "probe.db"))
+    probe.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    probe.execute("SELECT crsql_as_crr('t')")
+    before = probe.execute(COUNTER).fetchone()[0]
+    add_column(probe, "t", "y")
+    steps = probe.execute(COUNTER).fetchone()[0] - before
+    close(probe)
+
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    a.execute("SAVEPOINT s")
+    for i in range(steps):
+        a.execute(f"CREATE TABLE q{i} (x)")
+    a.execute(READS["scan"]).fetchall()
+    inside = a.execute(COUNTER).fetchone()[0]
+    a.execute("ROLLBACK TO s")
+    a.execute("RELEASE s")
+    a.execute("COMMIT")
+    add_column(b, "t", "y")
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (2, 'two', 'new')")
+
+    assert cids(a, "t", 2) == {"a", "y"}
+    close_all(a, b)
+
+
+def test_transactions_after_a_schema_change_cost_what_they_did_before(tmp_path):
+    # A schema change makes the stored counter suspect once. If re-reading a suspect value that the
+    # counter still equals counted as adopting a new one, every later write transaction would mark
+    # itself, make the value suspect again at its end, and reload the whole CRR list: measured at
+    # about 25 times slower with 63 CRRs. Compared in one process, before and after an alter, with
+    # a generous bound so a busy machine does not fail it.
+    import time
+
+    setup = connect(str(tmp_path / "perf.db"))
+    setup.isolation_level = None
+    for i in range(63):
+        setup.execute(f"CREATE TABLE p{i} (id PRIMARY KEY NOT NULL, a, b)")
+        setup.execute(f"SELECT crsql_as_crr('p{i}')")
+    close(setup)
+    # A fresh connection whose first look at the schema is a read, outside any transaction.
+    c = connect(str(tmp_path / "perf.db"))
+    c.isolation_level = None
+    c.execute("SELECT count(*) FROM crsql_changes").fetchone()
+
+    def run(start, end):
+        t = time.perf_counter()
+        for i in range(start, start + 300):
+            c.execute("BEGIN")
+            c.execute("INSERT INTO p0 VALUES (?, 1, 2)", (i,))
+            c.execute(end)
+        return time.perf_counter() - t
+
+    run(0, "COMMIT")  # warm up
+    before = run(1000, "COMMIT") + run(2000, "ROLLBACK")
+    c.execute("BEGIN")
+    add_column(c, "p1", "c")
+    c.execute("COMMIT")
+    after = run(3000, "COMMIT") + run(4000, "ROLLBACK")
+
+    assert after < 5 * before, f"{after:.3f}s after the alter, {before:.3f}s before"
+    close(c)

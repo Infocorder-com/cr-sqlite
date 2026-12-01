@@ -7,7 +7,7 @@ use core::{
 use sqlite_nostd::ResultCode;
 
 use crate::c::crsql_ExtData;
-use crate::tableinfo::{TableInfo, TABLE_INFO_SCHEMA_CHANGED_IN_TX};
+use crate::tableinfo::{make_schema_version_suspect, TableInfo, TABLE_INFO_SCHEMA_CHANGED_IN_TX};
 
 #[no_mangle]
 pub unsafe extern "C" fn crsql_commit_hook(user_data: *mut c_void) -> c_int {
@@ -28,21 +28,16 @@ pub unsafe extern "C" fn crsql_commit_hook(user_data: *mut c_void) -> c_int {
 // staticlib WASM build. Return void to match.
 #[no_mangle]
 pub unsafe extern "C" fn crsql_rollback_hook(user_data: *mut c_void) {
-    let ext_data = user_data as *mut crsql_ExtData;
-    // A rolled-back schema change takes `PRAGMA schema_version` back DOWN, so a later change on
-    // another connection can bring it back to a value this connection already stored, with a
-    // different schema behind it. Forget the stored value, so the next check reloads
-    // (**Write-Path-Only Flag**, `tableinfo.rs`).
-    (*ext_data).pragmaSchemaVersionForTableInfos = -1;
-    commit_or_rollback_reset(ext_data);
+    commit_or_rollback_reset(user_data as *mut crsql_ExtData);
 }
 
 pub unsafe fn commit_or_rollback_reset(ext_data: *mut crsql_ExtData) {
-    // A transaction that changed a CRR's schema may also have undone part of it with
-    // `ROLLBACK TO`, which runs no hook; the same reasoning as in `crsql_rollback_hook` applies
-    // to its commit.
+    // A marked transaction adopted a schema counter value while it held the write lock, so that
+    // value may belong to a schema that a rollback (or an earlier `ROLLBACK TO`) has undone, and a
+    // later change elsewhere can bring the counter back to it over a different schema. Make it
+    // suspect, so the next check reloads (**Write-Path-Only Flag**, `tableinfo.rs`).
     if (*ext_data).updatedTableInfosThisTx == TABLE_INFO_SCHEMA_CHANGED_IN_TX {
-        (*ext_data).pragmaSchemaVersionForTableInfos = -1;
+        make_schema_version_suspect(ext_data);
     }
     (*ext_data).pendingDbVersion = -1;
     (*ext_data).seq = 0;

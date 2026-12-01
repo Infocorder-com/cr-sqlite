@@ -253,9 +253,9 @@ int crsql_fetchPragmaSchemaVersion(sqlite3 *db, crsql_ExtData *pExtData,
     int version = sqlite3_column_int(pExtData->pPragmaSchemaVersionStmt, 0);
     sqlite3_reset(pExtData->pPragmaSchemaVersionStmt);
     // `!=`, not `>`: a rolled-back schema change takes the counter back down. That alone does
-    // not catch a later change that brings it back to the exact value stored, so the rollback
-    // and commit hooks also forget the stored value (`pragmaSchemaVersionForTableInfos = -1`,
-    // commit.rs).
+    // not catch a later change that brings it back to the exact value stored, so the stored
+    // value can also be made SUSPECT, encoded as a negative number that never equals the counter
+    // (tableinfo.rs, `make_schema_version_suspect`).
     if (which == DB_VERSION_SCHEMA_VERSION) {
       if (version != pExtData->pragmaSchemaVersion) {
         pExtData->pragmaSchemaVersion = version;

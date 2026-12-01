@@ -886,17 +886,32 @@ pub extern "C" fn crsql_drop_table_info_vec(ext_data: *mut crsql_ExtData) {
 // it, silently. Inside a write transaction no other connection can change the schema, and the
 // transaction always ends with one of the two hooks.
 //
-// This connection can change the schema inside its own write transaction, and `ROLLBACK TO` a
-// savepoint can undo such a change with no hook at all. So `crsql_as_crr` and `crsql_commit_alter`
-// mark the transaction (`TABLE_INFO_SCHEMA_CHANGED_IN_TX`), and from then until the hook every
-// write compares the schema counter again.
+// The schema counter is not a version: a rollback or a `ROLLBACK TO` takes it back down (and
+// `ROLLBACK TO` runs no hook at all), and a later change can bring it back to a value already
+// stored, over a different schema. Two rules follow:
 //
-// The counter is not a version of the schema: a rollback takes it back down, and a later change
-// can bring it back to a value already stored, over a different schema. So the stored value is
-// forgotten (set to -1, which forces the next check to reload) whenever it may be such a value:
-// when a schema change is marked, after any rollback, after the commit of a marked transaction,
-// and after a failed reload. A reload that finds the same tables and columns keeps the cached
-// list and its prepared statements.
+// 1. A counter value adopted while this connection holds a write transaction may belong to a
+//    schema that is later undone. Adopting one marks the transaction
+//    (`TABLE_INFO_SCHEMA_CHANGED_IN_TX`): every later write in it compares the counter again, and
+//    the commit or rollback hook makes the stored value SUSPECT.
+// 2. The functions that change a CRR's schema (`crsql_as_crr`, `crsql_begin_alter`,
+//    `crsql_commit_alter`) mark the transaction and make the stored value suspect themselves.
+//
+// A suspect value is kept, encoded as `-(value + 2)` in `pragmaSchemaVersionForTableInfos`, so it
+// always differs from the counter: the next check reloads the list. If the counter still equals the
+// suspect value, that reload is not a newly adopted value and does not mark the transaction. (With
+// a plain -1 it would: every transaction after a schema change re-adopted, re-marked and
+// re-forgot, and paid a full reload, measured at about 0.6 ms with 63 CRRs.)
+//
+// A failed or refused reload forgets the stored value outright (-1). A reload that finds the same
+// tables and columns keeps the cached list and its prepared statements.
+//
+// ⚠️ Not covered, both needing plain DDL (no cr-sqlite function) to land the counter on exactly a
+// stored value: (a) inside ONE transaction, a `ROLLBACK TO` that undoes a CRR change, then plain DDL
+// back to the value stored before it (with no read or write of a CRR in between), then a write;
+// (b) after a rolled-back schema change, a later transaction whose plain DDL lands on exactly that
+// value and that also rolls back, followed by another connection's change to that same value.
+// Closing them would need a full reload on every written row of a marked transaction.
 pub const TABLE_INFO_UNCHECKED: c_int = 0;
 pub const TABLE_INFO_CHECKED_IN_TX: c_int = 1;
 pub const TABLE_INFO_SCHEMA_CHANGED_IN_TX: c_int = 2;
@@ -937,7 +952,11 @@ pub fn ensure_table_infos_for_write(
     }
 
     let rc = refresh_table_infos(db, ext_data, err, 0);
-    if rc == ResultCode::OK as c_int && in_write_txn && flag == TABLE_INFO_UNCHECKED {
+    // Re-read: the refresh may have marked the transaction, and a mark must never be downgraded.
+    if rc == ResultCode::OK as c_int
+        && in_write_txn
+        && unsafe { (*ext_data).updatedTableInfosThisTx } == TABLE_INFO_UNCHECKED
+    {
         unsafe {
             (*ext_data).updatedTableInfosThisTx = TABLE_INFO_CHECKED_IN_TX;
         }
@@ -955,10 +974,18 @@ pub fn mark_schema_changed_in_tx(db: *mut sqlite::sqlite3, ext_data: *mut crsql_
         return;
     }
     unsafe {
-        (*ext_data).pragmaSchemaVersionForTableInfos = -1;
+        make_schema_version_suspect(ext_data);
         if crsql_inWriteTxn(db) != 0 {
             (*ext_data).updatedTableInfosThisTx = TABLE_INFO_SCHEMA_CHANGED_IN_TX;
         }
+    }
+}
+
+/// Keeps the stored schema counter value but makes the next check reload (see the comment above).
+pub unsafe fn make_schema_version_suspect(ext_data: *mut crsql_ExtData) {
+    let v = (*ext_data).pragmaSchemaVersionForTableInfos;
+    if v >= 0 {
+        (*ext_data).pragmaSchemaVersionForTableInfos = -(v + 2);
     }
 }
 
@@ -983,11 +1010,22 @@ fn refresh_table_infos(
     err: *mut *mut c_char,
     allowed_open_cursors: c_int,
 ) -> c_int {
+    let previous = unsafe { (*ext_data).pragmaSchemaVersionForTableInfos };
     let schema_changed =
         unsafe { crsql_fetchPragmaSchemaVersion(db, ext_data, TABLE_INFO_SCHEMA_VERSION) };
 
     if schema_changed < 0 {
         return ResultCode::ERROR as c_int;
+    }
+
+    // Rule 1 above: a value adopted inside a write transaction may later be undone. Re-reading a
+    // suspect value that the counter still equals is not adopting a new one.
+    let rechecked_suspect =
+        previous < -1 && unsafe { (*ext_data).pragmaSchemaVersionForTableInfos } == -(previous + 2);
+    if schema_changed > 0 && !rechecked_suspect && unsafe { crsql_inWriteTxn(db) } != 0 {
+        unsafe {
+            (*ext_data).updatedTableInfosThisTx = TABLE_INFO_SCHEMA_CHANGED_IN_TX;
+        }
     }
 
     let mut table_infos: Box<Vec<TableInfo>> =
@@ -1006,6 +1044,11 @@ fn refresh_table_infos(
             }
         };
         if same_shape(&table_infos, &new_table_infos) {
+            // The tables may have been dropped and recreated with the same columns: keep the
+            // statements, but not the cached causal lengths of their rows.
+            for tbl_info in table_infos.iter_mut() {
+                tbl_info.clear_cl_cache();
+            }
             forget(table_infos);
             return ResultCode::OK as c_int;
         }
