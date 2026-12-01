@@ -431,3 +431,21 @@ def test_a_rolled_back_plain_ddl_transaction_cannot_hide_a_later_change(tmp_path
 
     assert cids(a, "t", 2) == {"a", "y"}
     close_all(a, b)
+
+
+def test_a_rolled_back_alter_on_the_same_connection_leaves_crsql_changes_readable(tmp_path):
+    # Found by the randomized test (`test_stale_table_info_property.py`); fails on the unfixed code.
+    # A migration that adds a column and then rolls back left this connection's list holding the
+    # column, so its next write recorded a clock entry for a column that does not exist, and
+    # crsql_changes could no longer be read on any connection.
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    add_column(a, "t", "x")
+    a.execute("ROLLBACK")
+
+    a.execute("INSERT INTO t VALUES (2, 'two')")
+
+    assert cids(a, "t", 2) == {"a"}
+    fresh = connect(str(tmp_path / "stale.db"))
+    assert fresh.execute("SELECT count(*) FROM crsql_changes").fetchone()[0] > 0
+    close_all(a, b, fresh)
