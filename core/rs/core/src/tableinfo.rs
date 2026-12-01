@@ -1,6 +1,7 @@
 use crate::alloc::string::ToString;
 use crate::c::crsql_ExtData;
 use crate::c::crsql_fetchPragmaSchemaVersion;
+use crate::c::crsql_inWriteTxn;
 use crate::c::TABLE_INFO_SCHEMA_VERSION;
 use crate::pack_columns::bind_package_to_stmt;
 use crate::pack_columns::ColumnValue;
@@ -869,17 +870,91 @@ pub extern "C" fn crsql_drop_table_info_vec(ext_data: *mut crsql_ExtData) {
     }
 }
 
+// The table info cache and its "already checked" flag (**Write-Path-Only Flag**).
+//
+// Each connection caches the list of CRRs and their columns, and reloads it when
+// `PRAGMA schema_version` differs from the value it last saw. To spare a bulk write that check per
+// row, a WRITE sets `updatedTableInfosThisTx`, and later writes in the same transaction trust the
+// cache. The flag is cleared by the commit and rollback hooks (`commit_or_rollback_reset`).
+//
+// Only writes may set or honour it, and only while the connection holds a write transaction
+// (`crsql_inWriteTxn`). SQLite runs those hooks only for a transaction that wrote (or was opened
+// with an explicit BEGIN and rolled back), so a flag set outside a write transaction (by a read, or
+// by a direct call of a trigger function that wrote nothing) outlived it, and that connection's
+// next write trusted a list another connection had since made stale: an insert into a new CRR
+// failed with `table ... not found`, and an insert setting a new column wrote no clock entry for
+// it, silently. Inside a write transaction no other connection can change the schema, and the
+// transaction always ends with one of the two hooks.
+//
+// This connection can change the schema inside its own write transaction, and `ROLLBACK TO` a
+// savepoint can undo such a change with no hook at all. So `crsql_as_crr` and `crsql_commit_alter`
+// mark the transaction (`TABLE_INFO_SCHEMA_CHANGED_IN_TX`), and from then until the hook every
+// write compares the schema counter again.
+pub const TABLE_INFO_UNCHECKED: c_int = 0;
+pub const TABLE_INFO_CHECKED_IN_TX: c_int = 1;
+pub const TABLE_INFO_SCHEMA_CHANGED_IN_TX: c_int = 2;
+
+/// Schema-changing functions and the changes virtual table's connect step: compare the schema
+/// counter on every call and reload when it differs. Never sets or honours the flag. Refuses to
+/// reload while any `crsql_changes` cursor is open on this connection.
 #[no_mangle]
 pub extern "C" fn crsql_ensure_table_infos_are_up_to_date(
     db: *mut sqlite::sqlite3,
     ext_data: *mut crsql_ExtData,
     err: *mut *mut c_char,
 ) -> c_int {
-    let already_updated = unsafe { (*ext_data).updatedTableInfosThisTx == 1 };
-    if already_updated {
+    refresh_table_infos(db, ext_data, err, 0)
+}
+
+/// The changes virtual table's filter step: as above, except that the filtering cursor itself
+/// is open (it has released its own row statement first), so one open cursor is allowed.
+pub fn ensure_table_infos_for_read_cursor(
+    db: *mut sqlite::sqlite3,
+    ext_data: *mut crsql_ExtData,
+    err: *mut *mut c_char,
+) -> c_int {
+    refresh_table_infos(db, ext_data, err, 1)
+}
+
+/// Write paths only (the local-write triggers and `crsql_changes` inserts): honour the flag, and
+/// set it after a successful check, both only inside a write transaction. See the comment above.
+pub fn ensure_table_infos_for_write(
+    db: *mut sqlite::sqlite3,
+    ext_data: *mut crsql_ExtData,
+    err: *mut *mut c_char,
+) -> c_int {
+    let in_write_txn = unsafe { crsql_inWriteTxn(db) } != 0;
+    let flag = unsafe { (*ext_data).updatedTableInfosThisTx };
+    if in_write_txn && flag == TABLE_INFO_CHECKED_IN_TX {
         return ResultCode::OK as c_int;
     }
 
+    let rc = refresh_table_infos(db, ext_data, err, 0);
+    if rc == ResultCode::OK as c_int && in_write_txn && flag == TABLE_INFO_UNCHECKED {
+        unsafe {
+            (*ext_data).updatedTableInfosThisTx = TABLE_INFO_CHECKED_IN_TX;
+        }
+    }
+    rc
+}
+
+/// Marks this transaction as one that changed a CRR's schema on this connection, so every later
+/// write in it compares the schema counter (a `ROLLBACK TO` may undo the change without a hook).
+/// The commit or rollback hook clears the mark.
+pub fn mark_schema_changed_in_tx(ext_data: *mut crsql_ExtData) {
+    if !ext_data.is_null() {
+        unsafe {
+            (*ext_data).updatedTableInfosThisTx = TABLE_INFO_SCHEMA_CHANGED_IN_TX;
+        }
+    }
+}
+
+fn refresh_table_infos(
+    db: *mut sqlite::sqlite3,
+    ext_data: *mut crsql_ExtData,
+    err: *mut *mut c_char,
+    allowed_open_cursors: c_int,
+) -> c_int {
     let schema_changed =
         unsafe { crsql_fetchPragmaSchemaVersion(db, ext_data, TABLE_INFO_SCHEMA_VERSION) };
 
@@ -891,13 +966,21 @@ pub extern "C" fn crsql_ensure_table_infos_are_up_to_date(
         unsafe { Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>) };
 
     if schema_changed > 0 || table_infos.len() == 0 {
+        // An open `crsql_changes` cursor holds statements owned by the cached list, and its row
+        // ids index into it, so replacing the list under it would free statements it still uses.
+        // Refuse instead, and forget the counter so the next call after the cursor closes reloads.
+        if schema_changed > 0 && unsafe { (*ext_data).openChangesCursors } > allowed_open_cursors {
+            forget(table_infos);
+            unsafe {
+                (*ext_data).pragmaSchemaVersionForTableInfos = -1;
+            }
+            err.set("crsql - the schema changed while a crsql_changes read is open on this connection; finish or close that read first");
+            return ResultCode::ERROR as c_int;
+        }
         match pull_all_table_infos(db, ext_data, err) {
             Ok(new_table_infos) => {
                 *table_infos = new_table_infos;
                 forget(table_infos);
-                unsafe {
-                    (*ext_data).updatedTableInfosThisTx = 1;
-                }
                 return ResultCode::OK as c_int;
             }
             Err(e) => {
@@ -908,10 +991,7 @@ pub extern "C" fn crsql_ensure_table_infos_are_up_to_date(
     }
 
     forget(table_infos);
-    unsafe {
-        (*ext_data).updatedTableInfosThisTx = 1;
-    }
-    return ResultCode::OK as c_int;
+    ResultCode::OK as c_int
 }
 
 fn pull_all_table_infos(

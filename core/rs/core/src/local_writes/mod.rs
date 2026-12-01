@@ -13,7 +13,7 @@ use sqlite::{Context, ManagedStmt, Value};
 use sqlite_nostd::ResultCode;
 use sqlite_nostd::{self as sqlite, changes64};
 
-use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, ColumnInfo, TableInfo};
+use crate::tableinfo::{ensure_table_infos_for_write, ColumnInfo, TableInfo};
 
 pub mod after_delete;
 pub mod after_insert;
@@ -37,7 +37,7 @@ where
     let mut inner_err: *mut c_char = core::ptr::null_mut();
     let outer_err: *mut *mut c_char = &mut inner_err;
 
-    let rc = crsql_ensure_table_infos_are_up_to_date(ctx.db_handle(), ext_data, outer_err);
+    let rc = ensure_table_infos_for_write(ctx.db_handle(), ext_data, outer_err);
     if rc != ResultCode::OK as c_int {
         return Err(format!(
             "failed to ensure table infos are up to date: {}",

@@ -36,7 +36,19 @@ pub const SHA: &'static str = core::env!("CRSQLITE_COMMIT_SHA");
 //                    table name no longer turns the error into SQLITE_NOMEM
 //                    (Error Message NUL Escape). docs/CRSQLITE_INIT_RACE_FIX.md,
 //                    "Merge Input Validation".
+//   e6-table-info-recheck
+//                    a connection's cached CRR list is checked against the schema
+//                    counter on every read, and the per-transaction "already
+//                    checked" flag is set and honoured only by writes inside a
+//                    write transaction (Write-Path-Only Flag), so a read can no
+//                    longer leave a stale list for the connection's next write
+//                    after another connection changed the schema; a transaction
+//                    that ran `crsql_as_crr` or `crsql_commit_alter` rechecks on
+//                    every write (covering `ROLLBACK TO`); the counter is compared
+//                    with `!=`, not `>`; a reload while another `crsql_changes`
+//                    read is open is refused instead of freeing its statements.
+//                    README.md, change 6.
 pub const BUILD_ID: &'static str = concat!(
-    "e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation ",
+    "e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck ",
     core::env!("CRSQLITE_COMMIT_SHA")
 );

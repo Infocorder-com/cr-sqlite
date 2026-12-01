@@ -80,6 +80,7 @@ static int changesOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor) {
   memset(pCur, 0, sizeof(*pCur));
   *ppCursor = &pCur->base;
   pCur->pTab = (crsql_Changes_vtab *)p;
+  pCur->pTab->pExtData->openChangesCursors++;
   return SQLITE_OK;
 }
 
@@ -116,6 +117,7 @@ static int changesCrsrFinalize(crsql_Changes_cursor *crsr) {
 static int changesClose(sqlite3_vtab_cursor *cur) {
   crsql_Changes_cursor *pCur = (crsql_Changes_cursor *)cur;
   changesCrsrFinalize(pCur);
+  pCur->pTab->pExtData->openChangesCursors--;
   sqlite3_free(pCur);
   return SQLITE_OK;
 }

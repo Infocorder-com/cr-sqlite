@@ -49,6 +49,11 @@ struct crsql_ExtData {
   int mergeEqualValues;
   unsigned long long timestamp;
   void *ordinalMap;
+
+  // The number of `crsql_changes` cursors open on this connection (changesOpen /
+  // changesClose). A cursor holds statements that live in the table info cache, so
+  // the cache must not be reloaded while another cursor is open (tableinfo.rs).
+  int openChangesCursors;
 };
 
 crsql_ExtData *crsql_newExtData(sqlite3 *db);
@@ -57,6 +62,7 @@ void crsql_freeExtData(crsql_ExtData *pExtData);
 int crsql_fetchPragmaSchemaVersion(sqlite3 *db, crsql_ExtData *pExtData,
                                    int which);
 int crsql_fetchPragmaDataVersion(sqlite3 *db, crsql_ExtData *pExtData);
+int crsql_inWriteTxn(sqlite3 *db);
 int crsql_recreate_db_version_stmt(sqlite3 *db, crsql_ExtData *pExtData);
 void crsql_finalize(crsql_ExtData *pExtData);
 void crsql_init_ordinal_map(crsql_ExtData *pExtData);

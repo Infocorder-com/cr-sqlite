@@ -74,6 +74,7 @@ pub struct crsql_ExtData {
     pub mergeEqualValues: ::core::ffi::c_int,
     pub timestamp: ::core::ffi::c_ulonglong,
     pub ordinalMap: *mut ::core::ffi::c_void,
+    pub openChangesCursors: ::core::ffi::c_int,
 }
 
 #[repr(C)]
@@ -105,6 +106,7 @@ extern "C" {
         pExtData: *mut crsql_ExtData,
         which: c_int,
     ) -> c_int;
+    pub fn crsql_inWriteTxn(db: *mut sqlite::sqlite3) -> c_int;
     pub fn crsql_fetchPragmaDataVersion(
         db: *mut sqlite::sqlite3,
         pExtData: *mut crsql_ExtData,
@@ -271,7 +273,7 @@ fn bindgen_test_layout_crsql_ExtData() {
     let ptr = UNINIT.as_ptr();
     assert_eq!(
         ::core::mem::size_of::<crsql_ExtData>(),
-        168usize,
+        176usize,
         concat!("Size of: ", stringify!(crsql_ExtData))
     );
     assert_eq!(
@@ -509,6 +511,16 @@ fn bindgen_test_layout_crsql_ExtData() {
             stringify!(crsql_ExtData),
             "::",
             stringify!(ordinalMap)
+        )
+    );
+    assert_eq!(
+        unsafe { ::core::ptr::addr_of!((*ptr).openChangesCursors) as usize - ptr as usize },
+        168usize,
+        concat!(
+            "Offset of field: ",
+            stringify!(crsql_ExtData),
+            "::",
+            stringify!(openChangesCursors)
         )
     );
 }

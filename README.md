@@ -23,7 +23,7 @@ It also vendors a **different `sqlite-rs-embedded`**: the submodule points at [`
 
 ```
 sqlite> SELECT crsql_build_id();
-e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation <commit-sha>
+e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <commit-sha>
 ```
 
 | token | capability |
@@ -33,6 +33,7 @@ e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validati
 | `e3-tbl-collate-gate` | change 2's collation gate — the pushdown is declined under a non-`BINARY` collation |
 | `e4-init-atomic` | change 4 — extension init is atomic, a Half-Initialized Database is healed, and opens through `sqlite3_crsqlite_autoext_init` wait for a competing connection. ⚠️ The token does not show which entry point a host registered |
 | `e5-merge-validation` | change 5 — a peer's change merged through `crsql_changes` is refused, before anything is written, when its packed primary key has the wrong column count or a counter is outside 0 to 2^53; a NUL in its table name no longer reports `SQLITE_NOMEM` |
+| `e6-table-info-recheck` | change 6 — a read can no longer leave a connection's cached CRR list stale for its next write: reads always check the schema counter, only writes use the per-transaction "already checked" flag, and the counter is compared with `!=`. Before this, a write after a read could miss a new column's clock entry silently, or fail on a new table, when another connection had changed the schema |
 
 Upstream cr-sqlite has no `crsql_build_id()` at all, so its absence distinguishes a stock build from this fork.
 
@@ -96,6 +97,21 @@ It also stops a NUL byte in a peer's table name from turning the "no such table"
 
 - **Benefit:** a malformed or hostile change is an error instead of silent data corruption, a wedged cell, or a misleading out-of-memory code.
 - **Cost / who should be careful:** a change that was accepted before can now be refused. A host that applies a batch of changes in one transaction loses the whole batch when one change is refused. A database that already holds an out-of-range counter or a NULL key (only possible if a peer sent one to a build without this change) is not repaired, and fixed peers refuse the out-of-range counters it re-emits. No API, on-disk or wire-format change.
+
+### 6. Table info recheck (`e6-table-info-recheck`)
+
+Each connection caches the list of CRRs and their columns and reloads it when `PRAGMA schema_version` differs from the value it last saw. Stock cr-sqlite skips that check after the first one in a transaction, using a flag that the commit and rollback hooks clear. But SQLite runs those hooks only for a transaction that wrote (or an explicit `BEGIN` that rolled back), so a READ that loaded the cache (a connection's first use of `crsql_changes`, or any scan of it) left the flag set, and that connection's next write trusted its old list. If another connection had changed the schema in between, an insert into a new CRR failed with `table ... not found`, and an insert that set a new column wrote **no clock entry for that column**, so the value never synced and nothing reported an error.
+
+This fork's fix (**Write-Path-Only Flag**):
+
+- reads (`crsql_changes`' connect and filter steps) and the schema-changing functions compare the schema counter on every call, and never set or honour the flag;
+- only writes (the local-write triggers and inserts into `crsql_changes`) set and honour it, and only while the connection holds a write transaction (`sqlite3_txn_state`). Then no other connection can change the schema before the transaction ends, and it always ends with a hook that clears the flag. A trigger function called directly from a `SELECT` sets nothing;
+- `crsql_as_crr` and `crsql_commit_alter` mark the transaction, and every later write in it compares the counter again. That covers the table or column they add, and a `ROLLBACK TO` that undoes the change, which runs no hook;
+- a reload of the cached list while another `crsql_changes` read is open on the same connection is refused with `SQLITE_ERROR` ("the schema changed while a crsql_changes read is open on this connection"). Before, the reload freed statements the open read still used, and the process could crash. The extension data gains one field, `openChangesCursors`;
+- the counter is compared with `!=` instead of `>`, so a schema change this connection rolled back cannot hide a later one made elsewhere.
+
+- **Benefit:** writes after reads see schema changes made by other connections; no silently missing clock entries.
+- **Cost / who should be careful:** one `PRAGMA schema_version` step (an in-memory value) per read of `crsql_changes` (per filter call, so a join that re-filters it per outer row pays it per row); writes cost the same as before, except one counter check per written row for the rest of a transaction that ran `crsql_as_crr` or `crsql_commit_alter`. A same-connection schema change while a `crsql_changes` read is still open now makes the next read or write that needs the new schema fail until the open read finishes. ⚠️ A schema change made with plain DDL (not through `crsql_as_crr` or `crsql_begin_alter`/`crsql_commit_alter`) inside a write transaction that already wrote is still not seen by that transaction's later writes; it never was. Tables created with `CREATE VIRTUAL TABLE … USING crsql_cl_set` do not clear the flag either. No API, on-disk or wire-format change.
 
 ### Especially poor fits for this fork
 

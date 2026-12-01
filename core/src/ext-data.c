@@ -93,6 +93,7 @@ crsql_ExtData *crsql_newExtData(sqlite3 *db) {
   pExtData->ordinalMap = 0;
   pExtData->rowsImpacted = 0;
   pExtData->updatedTableInfosThisTx = 0;
+  pExtData->openChangesCursors = 0;
   crsql_init_table_info_vec(pExtData);
   crsql_init_last_db_versions_map(pExtData);
   crsql_init_ordinal_map(pExtData);
@@ -251,13 +252,16 @@ int crsql_fetchPragmaSchemaVersion(sqlite3 *db, crsql_ExtData *pExtData,
   if (rc == SQLITE_ROW) {
     int version = sqlite3_column_int(pExtData->pPragmaSchemaVersionStmt, 0);
     sqlite3_reset(pExtData->pPragmaSchemaVersionStmt);
+    // `!=`, not `>`: a schema change this connection rolled back leaves its stored counter
+    // above the database's, and a later change on another connection that brings the counter
+    // back to that number would otherwise be missed.
     if (which == DB_VERSION_SCHEMA_VERSION) {
-      if (version > pExtData->pragmaSchemaVersion) {
+      if (version != pExtData->pragmaSchemaVersion) {
         pExtData->pragmaSchemaVersion = version;
         return 1;
       }
     } else {
-      if (version > pExtData->pragmaSchemaVersionForTableInfos) {
+      if (version != pExtData->pragmaSchemaVersionForTableInfos) {
         pExtData->pragmaSchemaVersionForTableInfos = version;
         return 1;
       }
@@ -269,6 +273,13 @@ int crsql_fetchPragmaSchemaVersion(sqlite3 *db, crsql_ExtData *pExtData,
   }
 
   return -1;
+}
+
+// 1 when the connection holds a write transaction on any schema. Such a transaction
+// always ends with the commit or rollback hook, which is what lets the write path's
+// table info flag (tableinfo.rs) last until then.
+int crsql_inWriteTxn(sqlite3 *db) {
+  return sqlite3_txn_state(db, 0) == SQLITE_TXN_WRITE;
 }
 
 int crsql_fetchPragmaDataVersion(sqlite3 *db, crsql_ExtData *pExtData) {

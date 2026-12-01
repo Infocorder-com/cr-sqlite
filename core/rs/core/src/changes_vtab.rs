@@ -2,7 +2,7 @@ extern crate alloc;
 use crate::alloc::{collections::BTreeMap, string::ToString};
 use crate::changes_vtab_write::crsql_merge_insert;
 use crate::stmt_cache::reset_cached_stmt;
-use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
+use crate::tableinfo::{ensure_table_infos_for_read_cursor, TableInfo};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -321,12 +321,16 @@ unsafe fn changes_filter(
         (*cursor).pChangesStmt.finalize()?;
         (*cursor).pChangesStmt = null_mut();
     }
+    // The row statement belongs to the cached table list, which the check below may replace;
+    // release it first, as `changes_next` does (**Write-Path-Only Flag**, `tableinfo.rs`).
+    if !(*cursor).pRowStmt.is_null() {
+        let rc = reset_cached_stmt((*cursor).pRowStmt);
+        (*cursor).pRowStmt = null_mut();
+        rc?;
+    }
 
-    let c_rc = crsql_ensure_table_infos_are_up_to_date(
-        db,
-        (*tab).pExtData,
-        &mut (*tab).base.zErrMsg as *mut _,
-    );
+    let c_rc =
+        ensure_table_infos_for_read_cursor(db, (*tab).pExtData, &mut (*tab).base.zErrMsg as *mut _);
     if c_rc != 0 {
         if let Some(rc) = ResultCode::from_i32(c_rc) {
             return Err(rc);

@@ -402,7 +402,8 @@ pub extern "C" fn sqlite3_crsqlcore_init(
             "crsql_as_crr",
             -1,
             sqlite::UTF8 | sqlite::DETERMINISTIC,
-            None,
+            // The extension data, so it can mark the transaction (`mark_schema_changed_in_tx`).
+            Some(ext_data as *mut c_void),
             Some(x_crsql_as_crr),
             None,
             None,
@@ -982,11 +983,32 @@ unsafe extern "C" fn x_crsql_finalize(
  *
  * This allows users to create and modify tables as normal.
  */
+// `crsql_as_crr` and `crsql_commit_alter` change a CRR's schema on this connection, possibly inside a
+// write transaction whose earlier writes set the table info flag; a later write in that transaction
+// would trust the old list, and a later `ROLLBACK TO` can undo the change without any hook
+// (**Write-Path-Only Flag**, `tableinfo.rs`). So each marks the transaction when it returns, whether
+// it succeeded or not, and every later write in it compares the schema counter.
+// (`crsql_begin_alter` removes the table's triggers, so no local write reaches the cache until
+// `crsql_commit_alter`.)
 unsafe extern "C" fn x_crsql_as_crr(
     ctx: *mut sqlite::context,
     argc: i32,
     argv: *mut *mut sqlite::value,
 ) {
+    as_crr_impl(ctx, argc, argv);
+    tableinfo::mark_schema_changed_in_tx(ctx.user_data() as *mut c::crsql_ExtData);
+}
+
+unsafe extern "C" fn x_crsql_commit_alter(
+    ctx: *mut sqlite::context,
+    argc: i32,
+    argv: *mut *mut sqlite::value,
+) {
+    commit_alter_impl(ctx, argc, argv);
+    tableinfo::mark_schema_changed_in_tx(ctx.user_data() as *mut c::crsql_ExtData);
+}
+
+unsafe fn as_crr_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::value) {
     if argc == 0 {
         ctx.result_error(
             "Wrong number of args provided to crsql_as_crr. Provide the schema
@@ -1079,11 +1101,7 @@ unsafe extern "C" fn x_crsql_begin_alter(
     ctx.result_text_static("OK");
 }
 
-unsafe extern "C" fn x_crsql_commit_alter(
-    ctx: *mut sqlite::context,
-    argc: i32,
-    argv: *mut *mut sqlite::value,
-) {
+unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::value) {
     if argc == 0 {
         ctx.result_error(
             "Wrong number of args provided to crsql_commit_alter. Provide the

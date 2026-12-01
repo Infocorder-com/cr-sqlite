@@ -15,7 +15,7 @@ use crate::db_version::{get_or_set_site_ordinal, insert_db_version};
 use crate::pack_columns::bind_package_to_stmt;
 use crate::pack_columns::{unpack_columns, ColumnValue};
 use crate::stmt_cache::reset_cached_stmt;
-use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
+use crate::tableinfo::{ensure_table_infos_for_write, TableInfo};
 use crate::util::{error_cstring, slab_rowid};
 
 /**
@@ -431,7 +431,7 @@ unsafe fn merge_insert(
     let tab = vtab.cast::<crsql_Changes_vtab>();
     let db = (*tab).db;
 
-    let rc = crsql_ensure_table_infos_are_up_to_date(db, (*tab).pExtData, errmsg);
+    let rc = ensure_table_infos_for_write(db, (*tab).pExtData, errmsg);
     if rc != ResultCode::OK as i32 {
         let err = CString::new("Failed to update CRR table information")?;
         *errmsg = err.into_raw();

@@ -1421,3 +1421,45 @@ refused. What remains:
   macOS, Windows and the hub release eval are not verified there. Copies of two production project
   databases scanned with silicon_brain's `scripts/scan_crsqlite_merge_bounds.sh` hold nothing the merge
   checks would refuse.
+
+## 15. Table info recheck (`e6-table-info-recheck`) — written, not committed (2026-11-30)
+
+**What it fixes.** The **Stale Table Info Cache** (silicon_brain `SECURITY_FINDINGS.md` item 306): after a read of
+`crsql_changes`, a connection's next write could trust a CRR list another connection had made stale, failing for a
+new CRR or silently recording no clock entry for a new column. The fix is the **Write-Path-Only Flag**: only writes
+set and honour the per-transaction "already checked" flag, and only inside a write transaction; reads always compare
+`PRAGMA schema_version`; a transaction that ran `crsql_as_crr` or `crsql_commit_alter` rechecks on every write; the
+counter is compared with `!=`; and a reload while another `crsql_changes` read is open on the connection is refused
+with `SQLITE_ERROR` instead of freeing that read's statements. Fork README change 6;
+mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` → **The Stale Table Info Fix**.
+
+### Pin this
+
+| | |
+|---|---|
+| **`CRSQLITE_REF`** | ⬜ the fork commit that lands this change (not yet committed) |
+| **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
+| `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
+| toolchain | unchanged |
+
+### What downstream must change with the pin bump
+
+- **Gates**, in the same change as the pin: move every gate on `e5-merge-validation` to `e6-table-info-recheck` (the
+  CI `SB_REQUIRE_BUILD_MARKER`, `CRSQLITE_REQUIRED_MARKER` in `deploy/deploy-hub.sh`, the
+  `SB_REQUIRE_BUILD_MARKER` default in `deploy/run-spoke-iex.sh`, and the pin comment in
+  `scripts/build_crsqlite_static.sh`). The list is cumulative, so the new token implies the old ones.
+- **Tests:** the reproduction tests tagged `:crsqlite_stale_table_info` lose their exclusion tag and must pass.
+- **New error:** a same-connection schema change while a `crsql_changes` read is still open makes the next read or
+  write that needs the new schema fail with "the schema changed while a crsql_changes read is open on this
+  connection". It used to risk a crash.
+- **Unchanged:** the on-disk format, the wire format, the public SQL API and the startup shim. The extension data
+  struct gains a field (`openChangesCursors`), internal to the library. A read of `crsql_changes` costs one
+  in-memory `PRAGMA schema_version` step more per filter call; writes cost the same, except one check per row after
+  a schema change in the same transaction.
+
+### Verification (upstream, Linux, so far)
+
+`make test` green; `make valgrind-strict` 0 errors, 0 bytes in use at exit; the core crate's layout tests pass;
+`py/correctness` 335 passed, including `tests/test_stale_table_info.py` (15 cases, 12 red on the unfixed code); `make static` builds, and the token is in the
+static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS
+and Windows.
