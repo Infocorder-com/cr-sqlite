@@ -115,7 +115,7 @@ fn as_table_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::v
         return;
     }
 
-    if !release_own_savepoint(db, "as_table") {
+    if release_own_savepoint(db, "as_table").is_err() {
         ctx.result_error("failed to release as_table savepoint");
     }
 }
@@ -135,14 +135,19 @@ pub(crate) fn undo_own_savepoint(db: *mut sqlite::sqlite3, name: &str) {
 }
 
 // Release: when the savepoint is the outermost one (the function was called in autocommit), the
-// RELEASE is a commit and can fail with SQLITE_BUSY; then undo it, so no transaction stays open.
-// Returns whether the work was kept.
-pub(crate) fn release_own_savepoint(db: *mut sqlite::sqlite3, name: &str) -> bool {
-    if db.exec_safe(&format!("RELEASE {}", name)).is_ok() {
-        return true;
+// RELEASE is a commit and can fail (SQLITE_BUSY, or a deferred foreign key violation); then undo
+// it, so no transaction stays open, and return the RELEASE's own error code.
+pub(crate) fn release_own_savepoint(
+    db: *mut sqlite::sqlite3,
+    name: &str,
+) -> Result<(), ResultCode> {
+    match db.exec_safe(&format!("RELEASE {}", name)) {
+        Ok(_) => Ok(()),
+        Err(rc) => {
+            undo_own_savepoint(db, name);
+            Err(rc)
+        }
     }
-    undo_own_savepoint(db, name);
-    false
 }
 
 fn crsql_as_table_impl(db: *mut sqlite::sqlite3, table: &str) -> Result<ResultCode, ResultCode> {
@@ -1088,7 +1093,7 @@ unsafe fn as_crr_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqli
         return;
     }
 
-    if !release_own_savepoint(db, "as_crr") {
+    if release_own_savepoint(db, "as_crr").is_err() {
         ctx.result_error("failed to release as_crr savepoint");
         return;
     }

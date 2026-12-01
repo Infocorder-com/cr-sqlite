@@ -828,8 +828,10 @@ def test_a_failed_automigrate_undoes_only_its_own_work(tmp_path):
     c.execute("CREATE TABLE other (x)")
     c.execute("BEGIN")
     c.execute("INSERT INTO other VALUES (42)")
+    # `IF NOT EXISTS`, so the local run of the desired schema gets as far as creating zz before
+    # crsql_as_crr('nosuch') fails, and the undo has real work to take back.
     schema = (
-        "CREATE TABLE other (x); CREATE TABLE zz (id PRIMARY KEY NOT NULL, a); "
+        "CREATE TABLE IF NOT EXISTS other (x); CREATE TABLE IF NOT EXISTS zz (id PRIMARY KEY NOT NULL, a); "
         "SELECT crsql_as_crr('zz'); SELECT crsql_as_crr('nosuch');"
     )
     with pytest.raises(Exception):
@@ -840,4 +842,20 @@ def test_a_failed_automigrate_undoes_only_its_own_work(tmp_path):
     with pytest.raises(Exception):
         c.execute("RELEASE automigrate_tables")  # no savepoint left behind
     c.execute("COMMIT")
+    close(c)
+
+
+
+def test_a_failed_automigrate_cleanup_leaves_no_savepoint_open(tmp_path):
+    # Found by the focused review of the seventh round's changes; stock fails it too. The optional
+    # second argument (cleanup SQL, run on the in-memory database) failed after the savepoint was
+    # opened, and the function returned with it still open.
+    c = connect(str(tmp_path / "amc.db"))
+    c.isolation_level = None
+    with pytest.raises(Exception):
+        c.execute(
+            "SELECT crsql_automigrate(?, ?)",
+            ("CREATE TABLE IF NOT EXISTS foo (id PRIMARY KEY NOT NULL, a);", "SELECT * FROM nosuch_cleanup"),
+        ).fetchall()
+    assert not c.in_transaction, "the failed automigrate left its savepoint (a transaction) open"
     close(c)

@@ -89,8 +89,10 @@ fn automigrate_impl(
             ctx.result_error_code(mem_db.errcode());
             cleanup(mem_db)?;
             return Err(ResultCode::OK);
-        } else {
-            cleanup(mem_db)?;
+        } else if let Err(e) = cleanup(mem_db) {
+            // The optional cleanup SQL failed: returning with `?` here left the savepoint open.
+            crate::undo_own_savepoint(local_db, "automigrate_tables");
+            return Err(e);
         }
 
         if !desired_schema.is_empty() {
@@ -102,11 +104,7 @@ fn automigrate_impl(
         }
         // As for the other schema functions: a RELEASE that cannot commit is undone rather than
         // leaving a transaction open that the caller never began.
-        if crate::release_own_savepoint(local_db, "automigrate_tables") {
-            Ok(ResultCode::OK)
-        } else {
-            Err(ResultCode::BUSY)
-        }
+        crate::release_own_savepoint(local_db, "automigrate_tables").map(|_| ResultCode::OK)
     } else {
         ctx.result_error("could not open the temporary migration db");
         ctx.result_error_code(ResultCode::CANTOPEN);
