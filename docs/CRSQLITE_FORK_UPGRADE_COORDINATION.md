@@ -1422,7 +1422,7 @@ refused. What remains:
   databases scanned with silicon_brain's `scripts/scan_crsqlite_merge_bounds.sh` hold nothing the merge
   checks would refuse.
 
-## 15. Table info recheck (`e6-table-info-recheck`) — committed in stages (`b6cfee2b`, `cf8705fb`, `8c175c57`, `ae1e3ac0`), final revision not yet committed (2026-11-30)
+## 15. Table info recheck (`e6-table-info-recheck`) — final revision `33d8f556`; adopted downstream 2026-12-01
 
 **What it fixes.** The **Stale Table Info Cache** (silicon_brain `SECURITY_FINDINGS.md` item 306): after a read of
 `crsql_changes`, a connection's next write could trust a CRR list another connection had made stale, failing for a
@@ -1438,7 +1438,7 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⬜ the fork commit that lands the final revision. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5`, `811ea329`, `2980ecf8`, `4fefc234` and `4b5fb344` lack later reviews' fixes |
+| **`CRSQLITE_REF`** | ✅ **`33d8f55605c3e3770e9dbca50b5dcdd0cd6352de`**, pinned downstream 2026-12-01. ⛔ Pin none of the intermediate commits of this change: `b6cfee2b`, `cf8705fb`, `8c175c57` and `ae1e3ac0` each have a sequence, found by the next review, that writes a clock entry for a rolled-back column or loses one; `44740742` can strand a transaction after a failed `crsql_commit_alter`; `bc1568b5`, `811ea329`, `2980ecf8`, `4fefc234` and `4b5fb344` lack later reviews' fixes |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck <sha>` |
 | toolchain | unchanged |
@@ -1450,6 +1450,9 @@ mechanism and tests in silicon_brain's `docs/CRSQLITE_STALE_TABLE_INFO_PLAN.md` 
   `SB_REQUIRE_BUILD_MARKER` default in `deploy/run-spoke-iex.sh`, and the pin comment in
   `scripts/build_crsqlite_static.sh`). The list is cumulative, so the new token implies the old ones.
 - **Tests:** the reproduction tests tagged `:crsqlite_stale_table_info` lose their exclusion tag and must pass.
+- ✅ **Done downstream (2026-12-01):** the pin, the three gates and the pin comment moved; the static test NIF built
+  at `33d8f556` carries `e6-table-info-recheck`; the reproduction tests lost their tag and pass (one research probe
+  that recorded the old failure now asserts the fix), in the spoke and hub builds.
 - **New error:** a same-connection change to a CRR while a `crsql_changes` read is still open makes the next read
   or write on that connection fail with "the schema changed while a crsql_changes read is open on this connection".
   It used to risk a crash. A failed schema function (`crsql_as_crr`, `crsql_as_table`, `crsql_begin_alter`,
