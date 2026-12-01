@@ -44,9 +44,11 @@ pub const SHA: &'static str = core::env!("CRSQLITE_COMMIT_SHA");
 //                    longer leave a stale list for the connection's next write
 //                    after another connection changed the schema; a transaction
 //                    that ran `crsql_as_crr` or `crsql_commit_alter` rechecks on
-//                    every write (covering `ROLLBACK TO`); the counter is compared
-//                    with `!=`, not `>`; a reload while another `crsql_changes`
-//                    read is open is refused instead of freeing its statements.
+//                    every write (covering `ROLLBACK TO`); the stored counter is
+//                    forgotten after a rollback (it can return to an old value over
+//                    a different schema); a reload that would change the list while
+//                    another `crsql_changes` read is open is refused instead of
+//                    freeing its statements.
 //                    README.md, change 6.
 pub const BUILD_ID: &'static str = concat!(
     "e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck ",

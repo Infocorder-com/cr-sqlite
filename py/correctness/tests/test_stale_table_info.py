@@ -267,7 +267,9 @@ if sys.argv[2] == "tx":
     a.execute("BEGIN")
 cur = a.execute("SELECT * FROM crsql_changes")
 cur.fetchone()
-a.execute("CREATE TABLE z (x)")
+a.execute("CREATE TABLE z (id PRIMARY KEY NOT NULL, x)")
+if sys.argv[4] == "crr":
+    a.execute("SELECT crsql_as_crr('z')")
 try:
     a.execute("SELECT * FROM crsql_changes").fetchall()
     print("second read: ok")
@@ -286,11 +288,14 @@ print("after close:", a.execute("SELECT count(*) FROM crsql_changes").fetchone()
 
 
 @pytest.mark.parametrize("mode", ["autocommit", "tx"])
-def test_a_schema_change_while_a_changes_read_is_open_is_an_error_not_a_crash(tmp_path, mode):
+@pytest.mark.parametrize("ddl", ["plain", "crr"])
+def test_a_schema_change_while_a_changes_read_is_open_is_an_error_not_a_crash(tmp_path, mode, ddl):
     # Reloading the cached list frees statements an open crsql_changes cursor still uses. A read
-    # that would reload while another read is open on the connection must fail cleanly instead;
-    # once the open read is closed, reads see the new schema. Run in a child process: before the
-    # fix this crashed the process.
+    # that would reload while another read is open on the connection must fail cleanly instead,
+    # when the synced tables changed ("crr"); a change that leaves them as they were ("plain", a
+    # new table that is not a CRR) keeps the cached list, so the read is not refused. Once the open
+    # read is closed, reads see the new schema. Run in a child process: before the fix this
+    # crashed the process.
     import os, subprocess, sys
     import crsql_correctness
 
@@ -298,10 +303,131 @@ def test_a_schema_change_while_a_changes_read_is_open_is_an_error_not_a_crash(tm
     script = tmp_path / "open_cursor.py"
     script.write_text(OPEN_CURSOR_SCRIPT)
     proc = subprocess.run(
-        [sys.executable, str(script), str(tmp_path / "c.db"), mode, src],
+        [sys.executable, str(script), str(tmp_path / "c.db"), mode, src, ddl],
         capture_output=True, text=True, timeout=60, cwd=os.getcwd(),
     )
 
     assert proc.returncode == 0, f"child crashed ({proc.returncode}): {proc.stdout}{proc.stderr}"
-    assert "second read: " in proc.stdout and "schema changed while a crsql_changes read is open" in proc.stdout, proc.stdout
+    if ddl == "crr":
+        assert "second read: schema changed while a crsql_changes read is open" in proc.stdout.replace(
+            "second read: crsql - the ", "second read: "
+        ), proc.stdout
+    else:
+        # Not refused. (The second read may still fail with SQLITE_MISUSE: two crsql_changes reads
+        # open at once on one connection share cached statements, with or without this fix.)
+        assert "schema changed while" not in proc.stdout, proc.stdout
     assert "after close: 49" in proc.stdout, proc.stdout
+
+
+def test_a_rolled_back_transaction_cannot_hide_a_later_change_by_counter_collision(tmp_path):
+    # A rolls back a transaction that added column x and wrote; B then adds column y in the same
+    # number of steps, so the schema counter returns to the value A stored inside its rolled-back
+    # transaction. A's next write, with no read in between, must still see y.
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    add_column(a, "t", "x")
+    a.execute("INSERT INTO t (id, a, x) VALUES (5, 'five', 'x5')")
+    inside = a.execute(COUNTER).fetchone()[0]
+    a.execute("ROLLBACK")
+    add_column(b, "t", "y")
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (2, 'two', 'new')")
+
+    assert cids(a, "t", 2) == {"a", "y"}
+    assert a.execute("SELECT count(*) FROM t__crsql_clock WHERE col_name = 'x'").fetchone()[0] == 0
+    fresh = connect(str(tmp_path / "stale.db"))
+    assert fresh.execute("SELECT count(*) FROM crsql_changes").fetchone()[0] > 0
+    close_all(a, b, fresh)
+
+
+def test_a_committed_transaction_with_a_rolled_back_savepoint_cannot_hide_a_later_change(tmp_path):
+    # As above, but the alter is undone by ROLLBACK TO (no hook) and the transaction COMMITS.
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    a.execute("INSERT INTO t VALUES (2, 'two')")
+    a.execute("SAVEPOINT s")
+    add_column(a, "t", "x")
+    a.execute("INSERT INTO t (id, a, x) VALUES (5, 'five', 'x5')")
+    inside = a.execute(COUNTER).fetchone()[0]
+    a.execute("ROLLBACK TO s")
+    a.execute("RELEASE s")
+    a.execute("COMMIT")
+    add_column(b, "t", "y")
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (3, 'three', 'new')")
+
+    assert cids(a, "t", 3) == {"a", "y"}
+    close_all(a, b)
+
+
+def test_a_crr_recreated_after_rollback_to_in_one_transaction_gets_its_clock_entries(tmp_path):
+    # SAVEPOINT, make u a CRR with one value column, write, ROLLBACK TO, recreate u with two value
+    # columns and make it a CRR again: the counter is back at the same value, over a different u.
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    a.execute("INSERT INTO t VALUES (2, 'two')")
+    a.execute("SAVEPOINT s")
+    add_crr(a, "u")
+    a.execute("INSERT INTO u VALUES (1, 'x')")
+    a.execute("ROLLBACK TO s")
+    a.execute("CREATE TABLE u (id PRIMARY KEY NOT NULL, v, w)")
+    a.execute("SELECT crsql_as_crr('u')")
+    a.execute("INSERT INTO u VALUES (2, 'v2', 'w2')")
+    a.execute("RELEASE s")
+    a.execute("COMMIT")
+
+    assert cids(a, "u", 2) == {"v", "w"}
+    close_all(a, b)
+
+
+def test_a_refused_commit_alter_keeps_the_callers_earlier_writes(tmp_path):
+    # crsql_commit_alter cannot reload while a crsql_changes read is open on the connection. It
+    # must then undo only the alteration, not the caller's whole transaction.
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    a.execute("INSERT INTO t VALUES (100, 'earlier write')")
+    cur = a.execute("SELECT * FROM crsql_changes")
+    cur.fetchone()
+    a.execute("SELECT crsql_begin_alter('t')")
+    a.execute("ALTER TABLE t ADD COLUMN b")
+    with pytest.raises(Exception):
+        a.execute("SELECT crsql_commit_alter('t')").fetchall()
+    cur.close()
+
+    assert a.in_transaction, "the caller's transaction was rolled back"
+    a.execute("COMMIT")
+    assert a.execute("SELECT a FROM t WHERE id = 100").fetchone() == ("earlier write",)
+    assert [r[1] for r in a.execute("PRAGMA table_info(t)")] == ["id", "a"], "the alteration was not undone"
+    a.execute("INSERT INTO t VALUES (101, 'after')")
+    assert cids(a, "t", 101) == {"a"}
+    close_all(a, b)
+
+
+def test_a_rolled_back_plain_ddl_transaction_cannot_hide_a_later_change(tmp_path):
+    # No crsql function marks this transaction: A runs plain DDL, reads (storing the raised
+    # counter), and rolls back. B then adds a column in exactly as many schema steps, so the
+    # counter returns to the value A stored. A's next write must still see the new column.
+    probe = connect(str(tmp_path / "probe.db"))
+    probe.execute("CREATE TABLE t (id PRIMARY KEY NOT NULL, a)")
+    probe.execute("SELECT crsql_as_crr('t')")
+    before = probe.execute(COUNTER).fetchone()[0]
+    add_column(probe, "t", "y")
+    steps = probe.execute(COUNTER).fetchone()[0] - before
+    close(probe)
+
+    a, b = open_pair(tmp_path)
+    a.execute("BEGIN")
+    for i in range(steps):
+        a.execute(f"CREATE TABLE q{i} (x)")
+    a.execute(READS["scan"]).fetchall()
+    inside = a.execute(COUNTER).fetchone()[0]
+    a.execute("ROLLBACK")
+    add_column(b, "t", "y")
+    assert b.execute(COUNTER).fetchone()[0] == inside, "the test needs the counters to collide"
+
+    a.execute("INSERT INTO t (id, a, y) VALUES (2, 'two', 'new')")
+
+    assert cids(a, "t", 2) == {"a", "y"}
+    close_all(a, b)

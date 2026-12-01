@@ -996,7 +996,7 @@ unsafe extern "C" fn x_crsql_as_crr(
     argv: *mut *mut sqlite::value,
 ) {
     as_crr_impl(ctx, argc, argv);
-    tableinfo::mark_schema_changed_in_tx(ctx.user_data() as *mut c::crsql_ExtData);
+    tableinfo::mark_schema_changed_in_tx(ctx.db_handle(), ctx.user_data() as *mut c::crsql_ExtData);
 }
 
 unsafe extern "C" fn x_crsql_commit_alter(
@@ -1005,7 +1005,7 @@ unsafe extern "C" fn x_crsql_commit_alter(
     argv: *mut *mut sqlite::value,
 ) {
     commit_alter_impl(ctx, argc, argv);
-    tableinfo::mark_schema_changed_in_tx(ctx.user_data() as *mut c::crsql_ExtData);
+    tableinfo::mark_schema_changed_in_tx(ctx.db_handle(), ctx.user_data() as *mut c::crsql_ExtData);
 }
 
 unsafe fn as_crr_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mut sqlite::value) {
@@ -1173,13 +1173,20 @@ unsafe fn commit_alter_impl(ctx: *mut sqlite::context, argc: i32, argv: *mut *mu
         let error_str = if !err_msg.is_null() {
             unsafe { CStr::from_ptr(err_msg).to_string_lossy() }
         } else {
-            Cow::Borrowed("Hello World")
+            Cow::Borrowed("no detail")
         };
         ctx.result_error(&format!(
             "failed compacting tables post alteration: {}",
             error_str
         ));
-        let _ = db.exec_safe("ROLLBACK");
+        // Undo only the alteration (`crsql_begin_alter`'s savepoint), not the caller's whole
+        // transaction: its earlier writes stay, and the caller decides. Falls back to a full
+        // ROLLBACK when that savepoint does not exist (no `crsql_begin_alter`).
+        if db.exec_safe("ROLLBACK TO alter_crr").is_ok() {
+            let _ = db.exec_safe("RELEASE alter_crr");
+        } else {
+            let _ = db.exec_safe("ROLLBACK");
+        }
         return;
     }
 }

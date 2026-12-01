@@ -890,6 +890,13 @@ pub extern "C" fn crsql_drop_table_info_vec(ext_data: *mut crsql_ExtData) {
 // savepoint can undo such a change with no hook at all. So `crsql_as_crr` and `crsql_commit_alter`
 // mark the transaction (`TABLE_INFO_SCHEMA_CHANGED_IN_TX`), and from then until the hook every
 // write compares the schema counter again.
+//
+// The counter is not a version of the schema: a rollback takes it back down, and a later change
+// can bring it back to a value already stored, over a different schema. So the stored value is
+// forgotten (set to -1, which forces the next check to reload) whenever it may be such a value:
+// when a schema change is marked, after any rollback, after the commit of a marked transaction,
+// and after a failed reload. A reload that finds the same tables and columns keeps the cached
+// list and its prepared statements.
 pub const TABLE_INFO_UNCHECKED: c_int = 0;
 pub const TABLE_INFO_CHECKED_IN_TX: c_int = 1;
 pub const TABLE_INFO_SCHEMA_CHANGED_IN_TX: c_int = 2;
@@ -938,15 +945,36 @@ pub fn ensure_table_infos_for_write(
     rc
 }
 
-/// Marks this transaction as one that changed a CRR's schema on this connection, so every later
-/// write in it compares the schema counter (a `ROLLBACK TO` may undo the change without a hook).
-/// The commit or rollback hook clears the mark.
-pub fn mark_schema_changed_in_tx(ext_data: *mut crsql_ExtData) {
-    if !ext_data.is_null() {
-        unsafe {
+/// Called when this connection changed a CRR's schema: forces the next check to reload, and, if a
+/// write transaction is still open, marks it so every later write in it compares the schema
+/// counter (a `ROLLBACK TO` may undo the change without a hook). The commit or rollback hook
+/// clears the mark. In autocommit the function's own transaction has already ended, and its hook
+/// has run, so there is nothing to mark.
+pub fn mark_schema_changed_in_tx(db: *mut sqlite::sqlite3, ext_data: *mut crsql_ExtData) {
+    if ext_data.is_null() {
+        return;
+    }
+    unsafe {
+        (*ext_data).pragmaSchemaVersionForTableInfos = -1;
+        if crsql_inWriteTxn(db) != 0 {
             (*ext_data).updatedTableInfosThisTx = TABLE_INFO_SCHEMA_CHANGED_IN_TX;
         }
     }
+}
+
+// Same tables, in the same order, with the same columns: the cached list (and the statements it
+// has prepared, which an open `crsql_changes` read may be using) stays valid.
+fn same_shape(a: &[TableInfo], b: &[TableInfo]) -> bool {
+    fn cols_eq(x: &[ColumnInfo], y: &[ColumnInfo]) -> bool {
+        x.len() == y.len()
+            && x.iter()
+                .zip(y.iter())
+                .all(|(p, q)| p.cid == q.cid && p.name == q.name && p.pk == q.pk)
+    }
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(p, q)| {
+            p.tbl_name == q.tbl_name && cols_eq(&p.pks, &q.pks) && cols_eq(&p.non_pks, &q.non_pks)
+        })
 }
 
 fn refresh_table_infos(
@@ -966,10 +994,25 @@ fn refresh_table_infos(
         unsafe { Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>) };
 
     if schema_changed > 0 || table_infos.len() == 0 {
+        let new_table_infos = match pull_all_table_infos(db, ext_data, err) {
+            Ok(v) => v,
+            Err(e) => {
+                forget(table_infos);
+                // The new counter is already stored; forget it so the next call retries.
+                unsafe {
+                    (*ext_data).pragmaSchemaVersionForTableInfos = -1;
+                }
+                return e as c_int;
+            }
+        };
+        if same_shape(&table_infos, &new_table_infos) {
+            forget(table_infos);
+            return ResultCode::OK as c_int;
+        }
         // An open `crsql_changes` cursor holds statements owned by the cached list, and its row
         // ids index into it, so replacing the list under it would free statements it still uses.
         // Refuse instead, and forget the counter so the next call after the cursor closes reloads.
-        if schema_changed > 0 && unsafe { (*ext_data).openChangesCursors } > allowed_open_cursors {
+        if unsafe { (*ext_data).openChangesCursors } > allowed_open_cursors {
             forget(table_infos);
             unsafe {
                 (*ext_data).pragmaSchemaVersionForTableInfos = -1;
@@ -977,17 +1020,9 @@ fn refresh_table_infos(
             err.set("crsql - the schema changed while a crsql_changes read is open on this connection; finish or close that read first");
             return ResultCode::ERROR as c_int;
         }
-        match pull_all_table_infos(db, ext_data, err) {
-            Ok(new_table_infos) => {
-                *table_infos = new_table_infos;
-                forget(table_infos);
-                return ResultCode::OK as c_int;
-            }
-            Err(e) => {
-                forget(table_infos);
-                return e as c_int;
-            }
-        }
+        *table_infos = new_table_infos;
+        forget(table_infos);
+        return ResultCode::OK as c_int;
     }
 
     forget(table_infos);
