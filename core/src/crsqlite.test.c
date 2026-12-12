@@ -798,6 +798,7 @@ static void testBuildIdReportsFeatureMarker() {
   assert(strstr(buildId, "e4-init-atomic") != 0);
   assert(strstr(buildId, "e5-merge-validation") != 0);
   assert(strstr(buildId, "e6-table-info-recheck") != 0);
+  assert(strstr(buildId, "e7-readonly-reopen") != 0);
   sqlite3_finalize(pStmt);
 
   assert(crsql_close(db) == SQLITE_OK);

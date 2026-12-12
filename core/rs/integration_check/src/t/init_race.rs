@@ -817,6 +817,89 @@ fn init_race_reopen_writes_nothing() -> TResult {
     r
 }
 
+/// `CREATE TRIGGER` statements started on connections opened while the
+/// statement tracer is registered.
+static CREATE_TRIGGERS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn count_create_triggers(
+    _mask: core::ffi::c_uint,
+    _ctx: *mut c_void,
+    _stmt: *mut c_void,
+    sql: *mut c_void,
+) -> c_int {
+    if !sql.is_null() {
+        let text = CStr::from_ptr(sql as *const c_char).to_bytes();
+        if text
+            .windows(14)
+            .any(|w| w.eq_ignore_ascii_case(b"CREATE TRIGGER"))
+        {
+            CREATE_TRIGGERS_SEEN.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    0
+}
+
+/// An auto-extension registered ahead of cr-sqlite's, so the trace is in
+/// place before init runs inside sqlite3_open_v2.
+unsafe extern "C" fn install_statement_tracer(
+    db: *mut b::sqlite3,
+    _err: *mut *mut c_char,
+    _api: *const b::sqlite3_api_routines,
+) -> c_int {
+    b::sqlite3_trace_v2(
+        db,
+        b::SQLITE_TRACE_STMT,
+        Some(count_create_triggers),
+        null_mut(),
+    )
+}
+
+/// Opens with cr-sqlite and returns how many `CREATE TRIGGER` statements
+/// init started.
+fn create_triggers_during_open(path: &str, flags: c_int) -> Result<u32, String> {
+    CREATE_TRIGGERS_SEEN.store(0, Ordering::Relaxed);
+    unsafe {
+        b::sqlite3_reset_auto_extension();
+        let tracer: unsafe extern "C" fn(
+            *mut b::sqlite3,
+            *mut *mut c_char,
+            *const b::sqlite3_api_routines,
+        ) -> c_int = install_statement_tracer;
+        b::sqlite3_auto_extension(Some(core::mem::transmute(tracer)));
+        core_init(core::ptr::null());
+    }
+    let o = open_cr(path, flags);
+    unsafe {
+        b::sqlite3_reset_auto_extension();
+        core_init(core::ptr::null());
+    }
+    close_v2(o.db);
+    check!(o.rc == SQLITE_OK, "open failed: {} {}", o.rc, o.err);
+    Ok(CREATE_TRIGGERS_SEEN.load(Ordering::Relaxed))
+}
+
+/// **Site-Id Trigger Existence Check**: init issues no `CREATE TRIGGER` on a
+/// complete file. From SQLite 3.55.0 a read-only connection rejects even
+/// `CREATE TRIGGER IF NOT EXISTS` for an existing trigger, which failed every
+/// read-only open (`init_race_reopen_writes_nothing` catches that only when
+/// built against 3.55.0 or later; this test fails on any SQLite).
+fn init_race_reopen_creates_no_trigger() -> TResult {
+    let path = tmp_db("no_trigger");
+    let r = (|| -> TResult {
+        // Non-vacuity: a fresh file gets its three site-id triggers, and the
+        // tracer sees each one.
+        let fresh = create_triggers_during_open(&path, OPEN_RW)?;
+        check!(fresh == 3, "a fresh init started {} CREATE TRIGGER, not 3", fresh);
+        for (flags, label) in [(OPEN_RW, "read-write"), (OPEN_RO, "read-only")] {
+            let n = create_triggers_during_open(&path, flags)?;
+            check!(n == 0, "a {} reopen started {} CREATE TRIGGER", label, n);
+        }
+        Ok(())
+    })();
+    remove_db(&path);
+    r
+}
+
 /// SQLITE_BUSY from the `config.%` loop must fail the open, not silently
 /// fall back to the default setting.
 fn init_race_config_busy_fails() -> TResult {
@@ -1320,6 +1403,10 @@ const TESTS: &[(&str, fn() -> TResult)] = &[
     (
         "init_race_reopen_writes_nothing",
         init_race_reopen_writes_nothing,
+    ),
+    (
+        "init_race_reopen_creates_no_trigger",
+        init_race_reopen_creates_no_trigger,
     ),
     ("init_race_config_busy_fails", init_race_config_busy_fails),
     (

@@ -51,25 +51,58 @@ fn create_site_id_and_site_id_table(db: *mut sqlite3) -> Result<[u8; 16], Result
     insert_site_id(db)
 }
 
+fn has_trigger(db: *mut sqlite3, name: &str) -> Result<bool, ResultCode> {
+    let stmt = db.prepare_v2("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?")?;
+    stmt.bind_text(1, name, Destructor::STATIC)?;
+    Ok(stmt.step()? == ResultCode::ROW)
+}
+
+/// Creates each of the three site-id triggers that is missing, and issues no
+/// statement for one that exists (**Site-Id Trigger Existence Check**).
+///
+/// `IF NOT EXISTS` alone is not enough: from SQLite 3.55.0, on a read-only
+/// connection, `CREATE TRIGGER IF NOT EXISTS` for a trigger that already
+/// exists compiles to a schema write and fails with SQLITE_READONLY (3.54.1
+/// and earlier compiled it to a no-op; a read-write connection still does).
+/// Init runs this on every open, so every read-only open of a complete file
+/// failed. Checking first keeps init's fast path write-free on any SQLite.
 pub fn create_site_id_triggers(db: *mut sqlite3) -> Result<ResultCode, ResultCode> {
-    db.exec_safe(&format!(
-        "CREATE TRIGGER IF NOT EXISTS {tbl}_insert_trig AFTER INSERT ON \"{tbl}\"
-        WHEN NEW.ordinal != 0
-        BEGIN
-          VALUES (crsql_update_site_id(NEW.site_id, NEW.ordinal));
-        END;
-        CREATE TRIGGER IF NOT EXISTS {tbl}_update_trig AFTER UPDATE ON \"{tbl}\"
-        WHEN NEW.ordinal != 0
-        BEGIN
-          VALUES (crsql_update_site_id(NEW.site_id, NEW.ordinal));
-        END;
-        CREATE TRIGGER IF NOT EXISTS {tbl}_delete_trig AFTER DELETE ON \"{tbl}\"
-        WHEN OLD.ordinal != 0
-        BEGIN
-          VALUES (crsql_update_site_id(OLD.site_id, -1));
-        END;",
-        tbl = consts::TBL_SITE_ID
-    ))
+    let tbl = consts::TBL_SITE_ID;
+    let triggers = [
+        (
+            format!("{tbl}_insert_trig"),
+            format!(
+                "AFTER INSERT ON \"{tbl}\" WHEN NEW.ordinal != 0
+                BEGIN
+                  VALUES (crsql_update_site_id(NEW.site_id, NEW.ordinal));
+                END"
+            ),
+        ),
+        (
+            format!("{tbl}_update_trig"),
+            format!(
+                "AFTER UPDATE ON \"{tbl}\" WHEN NEW.ordinal != 0
+                BEGIN
+                  VALUES (crsql_update_site_id(NEW.site_id, NEW.ordinal));
+                END"
+            ),
+        ),
+        (
+            format!("{tbl}_delete_trig"),
+            format!(
+                "AFTER DELETE ON \"{tbl}\" WHEN OLD.ordinal != 0
+                BEGIN
+                  VALUES (crsql_update_site_id(OLD.site_id, -1));
+                END"
+            ),
+        ),
+    ];
+    for (name, body) in triggers.iter() {
+        if !has_trigger(db, name)? {
+            db.exec_safe(&format!("CREATE TRIGGER IF NOT EXISTS {name} {body};"))?;
+        }
+    }
+    Ok(ResultCode::OK)
 }
 
 #[no_mangle]

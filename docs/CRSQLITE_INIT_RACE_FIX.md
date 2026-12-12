@@ -756,6 +756,12 @@ accept every other file. If it is too strict, healthy databases take the write l
 over-strict check: on a read-only connection `BEGIN IMMEDIATE` becomes a read transaction, the re-check
 finds the file complete, and the open succeeds whether or not the check was too strict.
 
+The fast path must also issue no DDL. From SQLite 3.55.0, on a read-only connection, `CREATE TRIGGER IF
+NOT EXISTS` for a trigger that exists compiles to a schema write, so the site-id triggers' creation
+failed every read-only open of a complete file. Init now creates only a missing trigger
+(**Site-Id Trigger Existence Check**, README change 7, `e7-readonly-reopen`), pinned on any SQLite by
+`init_race_reopen_creates_no_trigger`.
+
 ### Litestream and other WAL-reading tools
 
 Nothing here changes what an external WAL reader such as Litestream sees: fast-path opens stay
@@ -816,6 +822,7 @@ Name them so a grep finds them all: prefix `init_race_`.
 | `init_race_loser_writes_nothing` | plain, cr-sqlite-free connection P holds `BEGIN IMMEDIATE` on a fresh file; budget overridden to 200 ms; open C with cr-sqlite; time the open with a monotonic clock | C's open fails; ⏱ **elapsed ≥ 150 ms** (it waited, rather than failing at once) and **elapsed < 200 ms + 1 s** (it gave up within the budget); after P rolls back the file is still empty. ⚠️ Before the fix C fails at once and the file is also empty, so **only the lower timing bound** distinguishes the fix |
 | `init_race_commit_busy` | P is a **plain, cr-sqlite-free** connection that holds `SHARED` (`BEGIN; SELECT count(*) FROM sqlite_master;`) on a fresh file; budget 200 ms; open C with cr-sqlite; time it | C's `COMMIT` waits out the budget (P cannot release on one thread) and rolls back: ⏱ **elapsed ≥ 150 ms** and **< 200 ms + 1 s**; the file is still empty; after P ends, C's next open succeeds. ⚠️ Before the fix C's first separately committed `CREATE TABLE` fails at once and rolls back, leaving the file empty too, so again **only the lower timing bound** is red before the fix |
 | `init_race_reopen_writes_nothing` | fully initialized file; open it read-write while P holds `BEGIN IMMEDIATE`; separately open it read-only (`SQLITE_OPEN_READONLY`) | both opens succeed at once (elapsed well under the budget). ⭐ The read-write half is the one that proves the fast path takes no write lock; the read-only half cannot detect an over-strict check (**Keeping the re-open path read-only**) |
+| `init_race_reopen_creates_no_trigger` | an auto-extension registered ahead of cr-sqlite's installs a statement trace; open a fresh file, then reopen it read-write and read-only | the fresh open starts exactly 3 `CREATE TRIGGER` (the trace works); each reopen starts none. Fails without the **Site-Id Trigger Existence Check** on any SQLite; `init_race_reopen_writes_nothing`'s read-only half catches the resulting failure only on SQLite 3.55.0 or later |
 | `init_race_config_busy_fails` | initialized file with `merge-equal-values` set; set the `UNIT_TEST` hook `crsql_test_force_config_step_rc = SQLITE_BUSY` (below); open; reset the hook | open fails rather than succeeding with the default |
 | `init_race_heal_refuses_crsql_named_trigger` | residue plus an application table and a **trigger** named `crsql_master` | open fails with the version-0 message; file bytes unchanged. Pins that heal rule 3 exempts the three names only as tables |
 | `init_race_busy_reports_code_and_message` | P holds `BEGIN IMMEDIATE` on a fresh file; budget 100 ms. (a) auto-extension open; (b) a plain connection calls `sqlite3_crsqlite_init` directly, as `sqlite3_load_extension` does; (c) the same inside a host transaction (`BEGIN; SELECT …`), i.e. the `SAVEPOINT crsql_init` path | (a) `SQLITE_BUSY` and `automatic extension loading failed: cr-sqlite init: database is locked`; (b) and (c) `SQLITE_BUSY` and `cr-sqlite init: database is locked`, freed with `sqlite3_free`; no cr-sqlite object written. Under the strict valgrind target: no leak or mismatched free (**Init Failure Code and Message**) |

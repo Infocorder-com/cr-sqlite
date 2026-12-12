@@ -50,7 +50,13 @@ pub const SHA: &'static str = core::env!("CRSQLITE_COMMIT_SHA");
 //                    another `crsql_changes` read is open is refused instead of
 //                    freeing its statements.
 //                    README.md, change 6.
+//   e7-readonly-reopen
+//                    init creates each site-id trigger only when it is missing,
+//                    so a complete file opens read-only under SQLite 3.55.0 and
+//                    later, which reject `CREATE TRIGGER IF NOT EXISTS` for an
+//                    existing trigger on a read-only connection (Site-Id Trigger
+//                    Existence Check). README.md, change 7.
 pub const BUILD_ID: &'static str = concat!(
-    "e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck ",
+    "e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck+e7-readonly-reopen ",
     core::env!("CRSQLITE_COMMIT_SHA")
 );
