@@ -1475,7 +1475,7 @@ change and passed 20,000 fresh sequences on the final revision; `make static` bu
 static archives and the loadable `.so`. Built from a scratch copy with the pinned submodule commit. Not yet run: macOS
 and Windows.
 
-## 16. Read-only reopen (`e7-readonly-reopen`) — uncommitted in the fork checkout; not yet pinned
+## 16. Read-only reopen (`e7-readonly-reopen`) — revision `6ede2575`; pinned downstream 2026-12-11
 
 **What it fixes.** exqlite 0.44.0 brought SQLite 3.55.0, which on a read-only connection compiles
 `CREATE TRIGGER IF NOT EXISTS` for an existing trigger to a schema write (3.54.1 compiled it to nothing; a
@@ -1490,7 +1490,7 @@ one, so a complete file's open issues no DDL on any SQLite. Fork README change 7
 
 | | |
 |---|---|
-| **`CRSQLITE_REF`** | ⏳ the fork commit carrying this change, once committed and pushed |
+| **`CRSQLITE_REF`** | ✅ **`6ede2575c4d0e5ce26416c2107b08e256cf9d90a`**, pinned downstream 2026-12-11 |
 | **submodule pin** | **unchanged**: `c3c01fb84622b29bdf356d060254f36c9f4ca9ce` |
 | `crsql_build_id()` | `e1-fd-close+e2-tbl-pushdown+e3-tbl-collate-gate+e4-init-atomic+e5-merge-validation+e6-table-info-recheck+e7-readonly-reopen <sha>` |
 | toolchain | unchanged |
@@ -1500,8 +1500,9 @@ one, so a complete file's open issues no DDL on any SQLite. Fork README change 7
 - **Gates**, in the same change as the pin: move every gate on `e6-table-info-recheck` to `e7-readonly-reopen`
   (the CI `SB_REQUIRE_BUILD_MARKER`, `CRSQLITE_REQUIRED_MARKER` in `deploy/deploy-hub.sh`, the
   `SB_REQUIRE_BUILD_MARKER` default in `deploy/run-spoke-iex.sh`, and the pin comment in
-  `scripts/build_crsqlite_static.sh`).
-- **New build gate (already in the downstream working tree):** the **Read-Only Reopen Gate** in
+  `scripts/build_crsqlite_static.sh`). ✅ **Done downstream (2026-12-11):** the pin, the three gates and the pin
+  comment moved; the static test NIF built at `6ede2575` carries `e7-readonly-reopen` and passes the gate.
+- **New build gate (downstream):** the **Read-Only Reopen Gate** in
   `scripts/build_crsqlite_static.sh` links a small program from the same `sqlite3.o`, shim and `crsqlite.a`,
   creates a database and reopens it read-only, and refuses the build if that fails. It refuses the current pin
   (`33d8f556`) with exqlite 0.44.0, so the static build cannot pass again until the pin moves.
