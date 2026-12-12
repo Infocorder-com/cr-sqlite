@@ -1484,7 +1484,8 @@ so **every read-only open of a database cr-sqlite had already set up failed** wi
 write a readonly database". Downstream that broke the spoke's restore and fresh-database checks and the hub's
 metrics (about 40 failing tests in the 2026-12-11 suite run). Nothing on disk changed. The fix is the
 **Site-Id Trigger Existence Check**: init looks each trigger up in `sqlite_master` and creates only a missing
-one, so a complete file's open issues no DDL on any SQLite. Fork README change 7.
+one, so a complete file's open starts no `CREATE TRIGGER` on any SQLite. Its three `CREATE TABLE IF NOT EXISTS`
+remain, and are no-ops read-only under 3.55.0. Fork README change 7.
 
 ### Pin this
 
@@ -1509,7 +1510,7 @@ one, so a complete file's open issues no DDL on any SQLite. Fork README change 7
 - **Unchanged:** the on-disk format, the wire format, the public SQL API and the startup shim. Each open costs one
   `sqlite_master` lookup per site-id trigger.
 
-### Verification (2026-12-11, Linux, from a scratch copy at `33d8f556` plus this change)
+### Verification (2026-12-11, Linux, from a scratch copy at `3cdca508` (doc-only on `33d8f556`) plus this change)
 
 `make test` green against the bundled SQLite 3.42.0 and against 3.55.0 (exqlite 0.44.0's amalgamation swapped in),
 24 of 24 init race tests each; without the fix, `init_race_reopen_creates_no_trigger` fails on both and

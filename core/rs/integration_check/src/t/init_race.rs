@@ -817,23 +817,44 @@ fn init_race_reopen_writes_nothing() -> TResult {
     r
 }
 
-/// `CREATE TRIGGER` statements started on connections opened while the
-/// statement tracer is registered.
+/// Statements started on connections opened while the statement tracer is
+/// registered: all of them, `CREATE TRIGGER`, and any other `CREATE` except
+/// init's three `CREATE TABLE IF NOT EXISTS` for its bookkeeping tables.
+static STATEMENTS_SEEN: AtomicU32 = AtomicU32::new(0);
 static CREATE_TRIGGERS_SEEN: AtomicU32 = AtomicU32::new(0);
+static OTHER_CREATES_SEEN: AtomicU32 = AtomicU32::new(0);
 
-unsafe extern "C" fn count_create_triggers(
+/// The `CREATE TABLE IF NOT EXISTS` statements init runs on every open. They
+/// are still read-only no-ops on SQLite 3.55.0 (tables, unlike triggers, are
+/// parsed on a read-only connection); any other DDL on a reopen fails the test.
+const KNOWN_TABLE_CREATES: [&[u8]; 3] = [
+    b"CREATE TABLE IF NOT EXISTS crsql_tracked_peers",
+    b"CREATE TABLE IF NOT EXISTS crsql_db_versions",
+    b"CREATE TABLE IF NOT EXISTS \"crsql_master\"",
+];
+
+fn contains_ignore_case(text: &[u8], needle: &[u8]) -> bool {
+    text.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+unsafe extern "C" fn count_statements(
     _mask: core::ffi::c_uint,
     _ctx: *mut c_void,
     _stmt: *mut c_void,
     sql: *mut c_void,
 ) -> c_int {
+    STATEMENTS_SEEN.fetch_add(1, Ordering::Relaxed);
     if !sql.is_null() {
         let text = CStr::from_ptr(sql as *const c_char).to_bytes();
-        if text
-            .windows(14)
-            .any(|w| w.eq_ignore_ascii_case(b"CREATE TRIGGER"))
-        {
+        if contains_ignore_case(text, b"CREATE TRIGGER") {
             CREATE_TRIGGERS_SEEN.fetch_add(1, Ordering::Relaxed);
+        } else if contains_ignore_case(text, b"CREATE ")
+            && !KNOWN_TABLE_CREATES
+                .iter()
+                .any(|k| contains_ignore_case(text, k))
+        {
+            OTHER_CREATES_SEEN.fetch_add(1, Ordering::Relaxed);
         }
     }
     0
@@ -849,15 +870,24 @@ unsafe extern "C" fn install_statement_tracer(
     b::sqlite3_trace_v2(
         db,
         b::SQLITE_TRACE_STMT,
-        Some(count_create_triggers),
+        Some(count_statements),
         null_mut(),
     )
 }
 
-/// Opens with cr-sqlite and returns how many `CREATE TRIGGER` statements
-/// init started.
-fn create_triggers_during_open(path: &str, flags: c_int) -> Result<u32, String> {
-    CREATE_TRIGGERS_SEEN.store(0, Ordering::Relaxed);
+/// What init started during one open.
+struct InitStatements {
+    total: u32,
+    create_triggers: u32,
+    other_creates: u32,
+}
+
+/// Opens with cr-sqlite, proves cr-sqlite is loaded on the connection (its
+/// `crsql_db_version()` answers), and returns what init started.
+fn statements_during_open(path: &str, flags: c_int) -> Result<InitStatements, String> {
+    for c in [&STATEMENTS_SEEN, &CREATE_TRIGGERS_SEEN, &OTHER_CREATES_SEEN] {
+        c.store(0, Ordering::Relaxed);
+    }
     unsafe {
         b::sqlite3_reset_auto_extension();
         let tracer: unsafe extern "C" fn(
@@ -869,30 +899,60 @@ fn create_triggers_during_open(path: &str, flags: c_int) -> Result<u32, String> 
         core_init(core::ptr::null());
     }
     let o = open_cr(path, flags);
+    // Taken before the query below, which is traced too.
+    let seen = InitStatements {
+        total: STATEMENTS_SEEN.load(Ordering::Relaxed),
+        create_triggers: CREATE_TRIGGERS_SEEN.load(Ordering::Relaxed),
+        other_creates: OTHER_CREATES_SEEN.load(Ordering::Relaxed),
+    };
     unsafe {
         b::sqlite3_reset_auto_extension();
         core_init(core::ptr::null());
     }
+    let loaded = if o.rc == SQLITE_OK {
+        exec(o.db, "SELECT crsql_db_version()")
+    } else {
+        Ok(())
+    };
     close_v2(o.db);
     check!(o.rc == SQLITE_OK, "open failed: {} {}", o.rc, o.err);
-    Ok(CREATE_TRIGGERS_SEEN.load(Ordering::Relaxed))
+    loaded.map_err(|e| format!("cr-sqlite is not loaded on the connection: {}", e))?;
+    Ok(seen)
 }
 
-/// **Site-Id Trigger Existence Check**: init issues no `CREATE TRIGGER` on a
-/// complete file. From SQLite 3.55.0 a read-only connection rejects even
-/// `CREATE TRIGGER IF NOT EXISTS` for an existing trigger, which failed every
-/// read-only open (`init_race_reopen_writes_nothing` catches that only when
-/// built against 3.55.0 or later; this test fails on any SQLite).
+/// **Site-Id Trigger Existence Check**: init issues no `CREATE TRIGGER`, and no
+/// DDL beyond its three `CREATE TABLE IF NOT EXISTS`, on a complete file. From
+/// SQLite 3.55.0 a read-only connection rejects even `CREATE TRIGGER IF NOT
+/// EXISTS` for an existing trigger, which failed every read-only open
+/// (`init_race_reopen_writes_nothing` catches that only when built against
+/// 3.55.0 or later; this test fails on any SQLite).
 fn init_race_reopen_creates_no_trigger() -> TResult {
     let path = tmp_db("no_trigger");
     let r = (|| -> TResult {
         // Non-vacuity: a fresh file gets its three site-id triggers, and the
         // tracer sees each one.
-        let fresh = create_triggers_during_open(&path, OPEN_RW)?;
-        check!(fresh == 3, "a fresh init started {} CREATE TRIGGER, not 3", fresh);
+        let fresh = statements_during_open(&path, OPEN_RW)?;
+        check!(
+            fresh.create_triggers == 3,
+            "a fresh init started {} CREATE TRIGGER, not 3",
+            fresh.create_triggers
+        );
         for (flags, label) in [(OPEN_RW, "read-write"), (OPEN_RO, "read-only")] {
-            let n = create_triggers_during_open(&path, flags)?;
-            check!(n == 0, "a {} reopen started {} CREATE TRIGGER", label, n);
+            let s = statements_during_open(&path, flags)?;
+            // Non-vacuity for the reopen: init ran on this connection.
+            check!(s.total > 0, "a {} reopen traced no statement at all", label);
+            check!(
+                s.create_triggers == 0,
+                "a {} reopen started {} CREATE TRIGGER",
+                label,
+                s.create_triggers
+            );
+            check!(
+                s.other_creates == 0,
+                "a {} reopen started {} unexpected CREATE statement(s)",
+                label,
+                s.other_creates
+            );
         }
         Ok(())
     })();

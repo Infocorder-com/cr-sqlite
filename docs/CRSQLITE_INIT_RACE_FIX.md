@@ -756,11 +756,13 @@ accept every other file. If it is too strict, healthy databases take the write l
 over-strict check: on a read-only connection `BEGIN IMMEDIATE` becomes a read transaction, the re-check
 finds the file complete, and the open succeeds whether or not the check was too strict.
 
-The fast path must also issue no DDL. From SQLite 3.55.0, on a read-only connection, `CREATE TRIGGER IF
-NOT EXISTS` for a trigger that exists compiles to a schema write, so the site-id triggers' creation
-failed every read-only open of a complete file. Init now creates only a missing trigger
-(**Site-Id Trigger Existence Check**, README change 7, `e7-readonly-reopen`), pinned on any SQLite by
-`init_race_reopen_creates_no_trigger`.
+The fast path must also issue no statement that compiles to a write. From SQLite 3.55.0 a read-only
+connection no longer loads triggers into its in-memory schema, so `CREATE TRIGGER IF NOT EXISTS` for a
+trigger that exists compiles to a schema write, and the site-id triggers' creation failed every read-only
+open of a complete file. Init now creates only a missing trigger (**Site-Id Trigger Existence Check**,
+README change 7, `e7-readonly-reopen`). Its three `CREATE TABLE IF NOT EXISTS` remain and are no-ops,
+because tables are still loaded read-only. `init_race_reopen_creates_no_trigger` pins this on any SQLite:
+a reopen may start no `CREATE TRIGGER` and no `CREATE` beyond those three.
 
 ### Litestream and other WAL-reading tools
 
